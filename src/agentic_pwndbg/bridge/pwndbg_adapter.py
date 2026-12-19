@@ -1,0 +1,615 @@
+"""Native pwndbg (`pwndbg.aglib.*` / `pwndbg.chain`) structured adapter.
+
+Gracefully degrades to `gdb_fallback` when pwndbg is absent or when an individual
+pwndbg subsystem (e.g. heap before libc initialization) is unavailable.
+Strictly stdlib + `gdb` + optional `pwndbg` only.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+import gdb
+
+from agentic_pwndbg.bridge import gdb_fallback as fb
+
+try:
+    import pwndbg  # type: ignore[import-not-found]
+    import pwndbg.aglib  # type: ignore[import-not-found]
+    import pwndbg.aglib.disasm  # type: ignore[import-not-found]
+    import pwndbg.aglib.elf  # type: ignore[import-not-found]
+    import pwndbg.aglib.heap  # type: ignore[import-not-found]
+    import pwndbg.aglib.memory  # type: ignore[import-not-found]
+    import pwndbg.aglib.symbol  # type: ignore[import-not-found]
+    import pwndbg.aglib.vmmap  # type: ignore[import-not-found]
+    import pwndbg.chain  # type: ignore[import-not-found]
+    import pwndbg.search  # type: ignore[import-not-found]
+
+    try:
+        import pwndbg.libc as pwndbg_libc  # type: ignore[import-not-found]
+    except Exception:
+        pwndbg_libc = None  # type: ignore[assignment]
+
+    HAS_PWNDBG = True
+except Exception:
+    pwndbg = None  # type: ignore[assignment]
+    pwndbg_libc = None  # type: ignore[assignment]
+    HAS_PWNDBG = False
+
+
+def disable_pwndbg_noise() -> None:
+    """Disable pwndbg auto-context printing and tips so bridge stays silent and fast."""
+    if not HAS_PWNDBG:
+        return
+    try:
+        pwndbg.config.context_sections.value = ""
+    except Exception:
+        try:
+            gdb.execute('set context-sections ""', to_string=True)
+        except Exception:
+            pass
+    for param_name, val in (
+        ("show_tips", False),
+        ("disable_colors", True),
+    ):
+        try:
+            param = getattr(pwndbg.config, param_name, None)
+            if param is not None:
+                param.value = val
+        except Exception:
+            pass
+
+
+def get_binary_profile() -> dict[str, Any]:
+    base = fb.get_binary_profile()
+    if not HAS_PWNDBG:
+        return base
+    base["pwndbg_loaded"] = True
+    base["pwndbg_version"] = getattr(pwndbg, "__version__", "unknown")
+
+    # Best-effort checksec extraction
+    checksec: dict[str, Any] = {}
+    try:
+        out = fb.strip_ansi(gdb.execute("checksec", to_string=True))
+        for line in out.splitlines():
+            if ":" in line:
+                k, v = line.split(":", 1)
+                key = k.strip().lower().replace(" ", "_")
+                if key in ("relro", "stack", "nx", "pie", "canary", "fortify", "rpath", "runpath", "stripped", "debuginfo"):
+                    checksec[key] = v.strip()
+    except Exception:
+        pass
+    base["checksec"] = checksec
+
+    try:
+        entry = pwndbg.aglib.elf.entry()
+        if entry:
+            base["entry_point"] = hex(int(entry))
+    except Exception:
+        pass
+    return base
+
+
+def get_vmmap() -> list[dict[str, Any]]:
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return fb.get_vmmap()
+    try:
+        pages = pwndbg.aglib.vmmap.get()
+        entries: list[dict[str, Any]] = []
+        first_seen_base: dict[str, int] = {}
+        for p in pages:
+            start = int(p.vaddr)
+            size = int(p.memsz)
+            end = start + size
+            obj = str(getattr(p, "objfile", "") or "")
+            if obj and obj not in first_seen_base:
+                first_seen_base[obj] = start
+            entries.append(
+                {
+                    "start": start,
+                    "end": end,
+                    "size": size,
+                    "perms": str(getattr(p, "permstr", getattr(p, "permstring", ""))),
+                    "offset": int(getattr(p, "offset", 0)),
+                    "objfile": obj,
+                    "base": first_seen_base.get(obj, start),
+                }
+            )
+        if entries:
+            return entries
+    except Exception:
+        pass
+    return fb.get_vmmap()
+
+
+def get_bases(mappings: list[dict[str, Any]] | None = None) -> dict[str, int]:
+    mappings = mappings if mappings is not None else get_vmmap()
+    bases = fb.get_bases(mappings)
+    if HAS_PWNDBG and fb.is_process_alive():
+        try:
+            exe_base = pwndbg.aglib.elf.exe()
+            if exe_base is not None:
+                bases["pie"] = int(exe_base.address)
+        except Exception:
+            pass
+    return bases
+
+
+def format_chain(value: int, limit: int = 5) -> str:
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return ""
+    try:
+        formatted = pwndbg.chain.format(value, limit=limit)
+        cleaned = fb.strip_ansi(str(formatted)).strip()
+        # Avoid redundant output when chain is just the raw hex value itself
+        if cleaned.lower() in (hex(value).lower(), f"0x{value:x}", "0x0"):
+            return ""
+        return cleaned
+    except Exception:
+        return ""
+
+
+def get_registers_and_chains() -> tuple[dict[str, int], dict[str, str]]:
+    regs = fb.get_registers()
+    chains: dict[str, str] = {}
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return regs, chains
+
+    # Prefer pwndbg.aglib.regs when available for architecture completeness
+    try:
+        gpr_names = list(pwndbg.aglib.regs.gpr)
+        extra = [n for n in (pwndbg.aglib.regs.pc_name, pwndbg.aglib.regs.stack, pwndbg.aglib.regs.frame, "eflags", "cpsr") if n]
+        ordered = []
+        for n in gpr_names + extra:
+            if n and n not in ordered:
+                ordered.append(n)
+        pw_regs: dict[str, int] = {}
+        for name in ordered:
+            val = pwndbg.aglib.regs[name]
+            if val is not None:
+                pw_regs[name] = int(val)
+        if pw_regs:
+            regs = pw_regs
+    except Exception:
+        pass
+
+    skip_chain = {"eflags", "cpsr", "flags", "cs", "ss", "ds", "es", "fs", "gs"}
+    for name, val in regs.items():
+        if name in skip_chain or val < 0x1000:
+            continue
+        ch = format_chain(val, limit=4)
+        if ch:
+            chains[name] = ch
+    return regs, chains
+
+
+def get_disasm(address: int | None = None, before: int = 2, after: int = 6) -> list[dict[str, Any]]:
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return fb.get_disasm(address=address, before=before, after=after)
+    pc = fb.get_pc()
+    target = address if address is not None else pc
+    if target is None:
+        return []
+    try:
+        insns, _ = pwndbg.aglib.disasm.near(target, instructions=max(1, after + 1), emulate=True)
+        out: list[dict[str, Any]] = []
+        for ins in insns:
+            addr = int(ins.address)
+            mnemonic = getattr(ins, "mnemonic", "")
+            op_str = getattr(ins, "op_str", "")
+            asm_str = f"{mnemonic} {op_str}".strip()
+            entry: dict[str, Any] = {
+                "addr": hex(addr),
+                "current": addr == pc,
+                "asm": asm_str,
+            }
+            target_const = getattr(ins, "target_const", None)
+            target_val = getattr(ins, "target", None)
+            if target_val is not None:
+                sym = None
+                try:
+                    sym = pwndbg.aglib.symbol.resolve_addr(int(target_val))
+                except Exception:
+                    pass
+                if sym:
+                    entry["target"] = sym
+            cond = getattr(ins, "condition", None)
+            if cond is not None and str(cond) not in ("InstructionCondition.UNDETERMINED", "UNDETERMINED"):
+                entry["branch"] = str(cond).split(".")[-1].lower()
+            if addr == pc and mnemonic.startswith("call"):
+                args_summary = _get_call_args_summary()
+                if args_summary:
+                    entry["call_args"] = args_summary
+            if target_const is not None and "target" not in entry:
+                entry["target_const"] = hex(int(target_const))
+            out.append(entry)
+        if out:
+            return out
+    except Exception:
+        pass
+    return fb.get_disasm(address=address, before=before, after=after)
+
+
+def _get_call_args_summary() -> list[str]:
+    try:
+        import pwndbg.arguments  # type: ignore[import-not-found]
+
+        args = pwndbg.arguments.get(pwndbg.aglib.disasm.one(fb.get_pc()))
+        res: list[str] = []
+        for arg, val in args[:6]:
+            name = getattr(arg, "name", None) or "arg"
+            val_int = int(val)
+            ch = format_chain(val_int, limit=3)
+            res.append(f"{name}={ch or hex(val_int)}")
+        return res
+    except Exception:
+        return []
+
+
+def telescope(addr: int, count: int = 8) -> list[dict[str, Any]]:
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return fb.telescope_plain(addr, count=count)
+    ptrsize = fb.get_arch_info()["ptrsize"]
+    endian = fb.get_arch_info()["endian"]
+    rows: list[dict[str, Any]] = []
+    try:
+        raw = pwndbg.aglib.memory.read(addr, ptrsize * count)
+    except Exception as exc:
+        return [{"error": str(exc)}]
+    for i in range(count):
+        slot_addr = addr + i * ptrsize
+        val = int.from_bytes(raw[i * ptrsize : (i + 1) * ptrsize], endian)
+        chain_str = format_chain(val, limit=5) or hex(val)
+        rows.append(
+            {
+                "offset": f"+0x{i * ptrsize:02x}",
+                "addr": hex(slot_addr),
+                "val": hex(val),
+                "chain": chain_str,
+            }
+        )
+    return rows
+
+
+def search_memory(
+    pattern: bytes,
+    perms_filter: str | None = None,
+    mapping_filter: str | None = None,
+    limit: int = 50,
+) -> dict[str, Any]:
+    if not HAS_PWNDBG or not fb.is_process_alive():
+        return fb.search_memory_plain(
+            pattern, perms_filter=perms_filter, mapping_filter=mapping_filter, limit=limit
+        )
+    try:
+        mappings = get_vmmap()
+        selected_mappings = []
+        for m in mappings:
+            if "r" not in m["perms"]:
+                continue
+            if perms_filter and any(c not in m["perms"] for c in perms_filter if c != "-"):
+                continue
+            if mapping_filter and mapping_filter.lower() not in (m["objfile"] or "").lower():
+                continue
+            selected_mappings.append(m)
+
+        hits: list[dict[str, Any]] = []
+        has_more = False
+        for m in selected_mappings:
+            remaining = limit - len(hits)
+            if remaining <= 0:
+                has_more = True
+                break
+            try:
+                gen = pwndbg.search.search(
+                    pattern,
+                    start=m["start"],
+                    end=m["end"],
+                    limit=remaining + 1,
+                )
+                for found in gen:
+                    if len(hits) < limit:
+                        addr = int(found)
+                        obj = m["objfile"].rsplit("/", 1)[-1] if m["objfile"] else "anon"
+                        hits.append(
+                            {
+                                "addr": hex(addr),
+                                "mapping": obj,
+                                "offset": hex(addr - m["base"]),
+                                "perms": m["perms"],
+                            }
+                        )
+                    else:
+                        has_more = True
+                        break
+            except Exception:
+                continue
+        return {"returned": len(hits), "has_more": has_more, "hits": hits}
+    except Exception:
+        return fb.search_memory_plain(
+            pattern, perms_filter=perms_filter, mapping_filter=mapping_filter, limit=limit
+        )
+
+
+def get_got_plt(limit: int = 60, name_filter: str | None = None) -> dict[str, Any]:
+    if not HAS_PWNDBG:
+        return {"supported": False, "reason": "pwndbg not loaded", "entries": []}
+    try:
+        out = fb.strip_ansi(gdb.execute("got", to_string=True))
+        entries: list[dict[str, Any]] = []
+        # Typical pwndbg got line: `[0x555555558018] puts@GLIBC_2.2.5 -> 0x7ffff7e05be0 (puts)`
+        pat = re.compile(r"\[(0x[0-9a-fA-F]+)\]\s+(\S+)\s*->\s*(.+)")
+        for line in out.splitlines():
+            m = pat.search(line)
+            if not m:
+                continue
+            sym = m.group(2)
+            if name_filter and name_filter.lower() not in sym.lower():
+                continue
+            entries.append({"got_addr": m.group(1), "symbol": sym, "target": m.group(3).strip()})
+            if len(entries) >= limit:
+                break
+        return {"supported": True, "count": len(entries), "entries": entries}
+    except Exception as exc:
+        return {"supported": False, "error": str(exc), "entries": []}
+
+
+def inspect_heap(
+    view: str = "summary",
+    address: int | None = None,
+    bin_types: list[str] | None = None,
+    limit: int = 32,
+    offset: int = 0,
+) -> dict[str, Any]:
+    """Structured GLibc ptmalloc heap inspection via `pwndbg.aglib.heap`."""
+    if not HAS_PWNDBG:
+        return {"supported": False, "error": "pwndbg is not loaded in this session"}
+    if not fb.is_process_alive():
+        return {"supported": False, "error": "No live process"}
+
+    allocator = getattr(pwndbg.aglib.heap, "current", None)
+    if allocator is None or not allocator.is_initialized():
+        return {
+            "supported": True,
+            "initialized": False,
+            "message": "Heap allocator is not yet initialized (no heap allocation observed).",
+        }
+
+    glibc_ver = None
+    if pwndbg_libc is not None:
+        try:
+            v = pwndbg_libc.version()
+            glibc_ver = ".".join(str(x) for x in v) if v else None
+        except Exception:
+            pass
+
+    if view == "summary":
+        return _heap_summary(allocator, glibc_ver)
+    if view == "bins":
+        return _heap_bins(allocator, glibc_ver, bin_types=bin_types)
+    if view == "chunks":
+        return _heap_chunks(allocator, glibc_ver, start_addr=address, limit=limit, offset=offset)
+    if view == "chunk_at":
+        if address is None:
+            return {"supported": True, "error": "address is required for view='chunk_at'"}
+        return _heap_chunk_at(allocator, address)
+    return {"supported": True, "error": f"Unknown heap view: {view!r}"}
+
+
+def _serialize_bins_collection(bins_obj: Any) -> dict[str, Any]:
+    if bins_obj is None:
+        return {}
+    result: dict[str, Any] = {}
+    bins_map = getattr(bins_obj, "bins", None)
+    if not isinstance(bins_map, dict):
+        return {}
+    for size_or_key, b in bins_map.items():
+        fd_chain = getattr(b, "fd_chain", None) or []
+        bk_chain = getattr(b, "bk_chain", None) or []
+        count = getattr(b, "count", None)
+        is_corrupted = bool(getattr(b, "is_corrupted", False))
+        if not fd_chain and not count:
+            continue
+        key_str = hex(size_or_key) if isinstance(size_or_key, int) else str(size_or_key)
+        entry: dict[str, Any] = {
+            "fd_chain": [hex(int(x)) if isinstance(x, int) else str(x) for x in fd_chain[:24]],
+        }
+        if count is not None:
+            entry["count"] = int(count)
+        if bk_chain:
+            entry["bk_chain"] = [hex(int(x)) if isinstance(x, int) else str(x) for x in bk_chain[:24]]
+        if is_corrupted:
+            entry["corrupted"] = True
+        result[key_str] = entry
+    return result
+
+
+def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
+    arena = allocator.main_arena
+    top_addr = None
+    top_size = None
+    try:
+        top_addr = int(arena.top)
+        top_chunk = _chunk_from_addr(allocator, top_addr)
+        top_size = top_chunk.get("size") if top_chunk else None
+    except Exception:
+        pass
+
+    bin_counts: dict[str, int] = {}
+    for name, getter in (
+        ("tcache", lambda: allocator.tcachebins(None)),
+        ("fastbins", lambda: allocator.fastbins(arena.address)),
+        ("unsortedbin", lambda: allocator.unsortedbin(arena.address)),
+        ("smallbins", lambda: allocator.smallbins(arena.address)),
+        ("largebins", lambda: allocator.largebins(arena.address)),
+    ):
+        try:
+            col = getter()
+            serialized = _serialize_bins_collection(col)
+            bin_counts[name] = len(serialized)
+        except Exception:
+            bin_counts[name] = 0
+
+    return {
+        "supported": True,
+        "initialized": True,
+        "glibc_version": glibc_ver,
+        "allocator": type(allocator).__name__,
+        "main_arena": hex(int(arena.address)) if arena is not None else None,
+        "top_chunk": {"addr": hex(top_addr), "size": top_size} if top_addr is not None else None,
+        "non_empty_bins": bin_counts,
+    }
+
+
+def _heap_bins(
+    allocator: Any,
+    glibc_ver: str | None,
+    bin_types: list[str] | None = None,
+) -> dict[str, Any]:
+    arena = allocator.main_arena
+    requested = set(bin_types) if bin_types else {"tcache", "fastbins", "unsortedbin", "smallbins", "largebins"}
+    getters = {
+        "tcache": lambda: allocator.tcachebins(None),
+        "fastbins": lambda: allocator.fastbins(arena.address),
+        "unsortedbin": lambda: allocator.unsortedbin(arena.address),
+        "smallbins": lambda: allocator.smallbins(arena.address),
+        "largebins": lambda: allocator.largebins(arena.address),
+    }
+    bins_out: dict[str, Any] = {}
+    for name in ("tcache", "fastbins", "unsortedbin", "smallbins", "largebins"):
+        if name not in requested:
+            continue
+        try:
+            col = getters[name]()
+            bins_out[name] = _serialize_bins_collection(col)
+        except Exception as exc:
+            bins_out[name] = {"error": str(exc)}
+    return {
+        "supported": True,
+        "initialized": True,
+        "glibc_version": glibc_ver,
+        "bins": bins_out,
+    }
+
+
+def _chunk_from_addr(allocator: Any, addr: int) -> dict[str, Any] | None:
+    try:
+        from pwndbg.aglib.heap.ptmalloc import Chunk  # type: ignore[import-not-found]
+
+        c = Chunk(addr)
+        size = int(c.size) if c.size is not None else None
+        real_size = int(c.real_size) if c.real_size is not None else None
+        info: dict[str, Any] = {
+            "addr": hex(int(c.address)),
+            "size": hex(size) if size is not None else None,
+            "real_size": hex(real_size) if real_size is not None else None,
+            "flags": {
+                "prev_inuse": bool(c.prev_inuse),
+                "is_mmapped": bool(c.is_mmapped),
+                "non_main_arena": bool(c.non_main_arena),
+            },
+            "is_top_chunk": bool(c.is_top_chunk),
+        }
+        try:
+            info["in_use"] = bool(not c.is_top_chunk and _is_chunk_in_use(c))
+        except Exception:
+            pass
+        return info
+    except Exception:
+        return None
+
+
+def _is_chunk_in_use(chunk: Any) -> bool:
+    nxt = chunk.next_chunk()
+    if nxt is None:
+        return True
+    return bool(nxt.prev_inuse)
+
+
+def _heap_chunks(
+    allocator: Any,
+    glibc_ver: str | None,
+    start_addr: int | None = None,
+    limit: int = 32,
+    offset: int = 0,
+) -> dict[str, Any]:
+    from pwndbg.aglib.heap.ptmalloc import Heap  # type: ignore[import-not-found]
+
+    try:
+        heap = Heap(start_addr) if start_addr is not None else allocator.main_arena.active_heap
+        chunks: list[dict[str, Any]] = []
+        total = 0
+        for c in heap:
+            if total >= offset and len(chunks) < limit:
+                size = int(c.size) if c.size is not None else None
+                real_size = int(c.real_size) if c.real_size is not None else None
+                entry: dict[str, Any] = {
+                    "addr": hex(int(c.address)),
+                    "size": hex(size) if size is not None else None,
+                    "real_size": hex(real_size) if real_size is not None else None,
+                    "prev_inuse": bool(c.prev_inuse),
+                    "is_top_chunk": bool(c.is_top_chunk),
+                }
+                chunks.append(entry)
+            total += 1
+            if total >= offset + limit + 512:
+                break
+        return {
+            "supported": True,
+            "initialized": True,
+            "glibc_version": glibc_ver,
+            "heap_start": hex(int(heap.start)),
+            "heap_end": hex(int(heap.end)),
+            "offset": offset,
+            "returned": len(chunks),
+            "total_scanned": total,
+            "chunks": chunks,
+        }
+    except Exception as exc:
+        return {"supported": True, "error": str(exc)}
+
+
+def _heap_chunk_at(allocator: Any, addr: int) -> dict[str, Any]:
+    info = _chunk_from_addr(allocator, addr)
+    if info is None:
+        return {"supported": True, "error": f"Failed to parse chunk at {hex(addr)}"}
+    # Add short payload/fd-bk preview
+    try:
+        ptrsize = fb.get_arch_info()["ptrsize"]
+        raw = pwndbg.aglib.memory.read(addr + 2 * ptrsize, min(32, max(16, 2 * ptrsize)))
+        info["user_data_addr"] = hex(addr + 2 * ptrsize)
+        info["user_data_hex"] = raw.hex()
+        printable = "".join(chr(b) if 32 <= b < 127 else "." for b in raw)
+        info["user_data_ascii"] = printable
+    except Exception:
+        pass
+    return {"supported": True, "chunk": info}
+
+
+def detect_stdin_block_hint() -> str | None:
+    """Detect whether the stopped inferior is likely blocked waiting on stdin (fd 0)."""
+    if not fb.is_process_alive():
+        return None
+    bt = fb.get_backtrace(limit=5)
+    stdin_funcs = (
+        "__GI___libc_read",
+        "__libc_read",
+        "read",
+        "fgets",
+        "_IO_file_underflow",
+        "__isoc99_scanf",
+        "__isoc23_scanf",
+        "scanf",
+        "getchar",
+        "getline",
+    )
+    func_names = [f.get("func", "") for f in bt]
+    if any(any(sf in fn for sf in stdin_funcs) for fn in func_names):
+        regs = fb.get_registers()
+        # On x86_64 Linux syscall read(fd=rdi, ...), fd == 0 means stdin;
+        # On aarch64, x0 == 0.
+        fd_reg = regs.get("rdi") if "rdi" in regs else regs.get("x0")
+        if fd_reg in (0, None):
+            return "inferior_likely_waiting_for_stdin"
+    return None

@@ -1,0 +1,219 @@
+"""End-to-end MCP protocol tests for both `stdio` and `streamable-http` transports."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import socket
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import uvicorn
+from mcp import ClientSession
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
+
+from agentic_pwndbg.cli import build_http_app
+from agentic_pwndbg.server.mcp_server import create_mcp_server
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+BIN_DIR = FIXTURES_DIR / "bin"
+
+EXPECTED_TOOLS = {
+    "debug_start",
+    "debug_io",
+    "debug_stop",
+    "debug_run",
+    "debug_breakpoints",
+    "debug_trace",
+    "debug_checkpoint",
+    "inspect_context",
+    "inspect_memory",
+    "inspect_layout",
+    "inspect_heap",
+    "eval_batch",
+    "exec_raw",
+}
+
+
+@pytest.fixture(scope="module", autouse=True)
+def build_fixtures() -> None:
+    subprocess.run(["make", "-C", str(FIXTURES_DIR), "all"], check=True)
+
+
+def _extract_tool_json(call_result: Any) -> dict[str, Any]:
+    if getattr(call_result, "structuredContent", None) is not None:
+        sc = call_result.structuredContent
+        if isinstance(sc, dict):
+            return sc
+    for item in call_result.content:
+        text = getattr(item, "text", None)
+        if text:
+            return json.loads(text)
+    raise AssertionError(f"Could not extract JSON payload from MCP tool result: {call_result!r}")
+
+
+def _free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+@pytest.mark.asyncio
+async def test_mcp_stdio_end_to_end() -> None:
+    params = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "agentic_pwndbg.cli", "--transport", "stdio"],
+    )
+    async with stdio_client(params) as (read_stream, write_stream):
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+
+            tools = await session.list_tools()
+            names = {t.name for t in tools.tools}
+            assert EXPECTED_TOOLS.issubset(names)
+
+            started = _extract_tool_json(
+                await session.call_tool(
+                    "debug_start",
+                    {
+                        "mode": "launch",
+                        "binary": str(BIN_DIR / "target_basic"),
+                        "gdbinit_mode": "pwndbg_only",
+                    },
+                )
+            )
+            assert started["ok"] is True
+            assert started["pwndbg_loaded"] is True
+            sid = started["session_id"]
+
+            try:
+                bp = _extract_tool_json(
+                    await session.call_tool(
+                        "debug_breakpoints",
+                        {
+                            "session_id": sid,
+                            "action": "add",
+                            "specs": [{"location": "compute_sum"}],
+                        },
+                    )
+                )
+                assert bp["ok"] is True
+
+                stopped = _extract_tool_json(
+                    await session.call_tool(
+                        "debug_run",
+                        {"session_id": sid, "action": "run", "profile": "standard"},
+                    )
+                )
+                assert stopped["ok"] is True
+                assert stopped["stop_reason"] == "breakpoint"
+
+                ev = _extract_tool_json(
+                    await session.call_tool(
+                        "eval_batch",
+                        {"session_id": sid, "expressions": ["n", "packet_head->name"]},
+                    )
+                )
+                assert ev["ok"] is True
+                assert ev["results"]["n"]["value"] == 1
+                assert ev["results"]["packet_head->name"]["value"] == "head"
+            finally:
+                closed = _extract_tool_json(
+                    await session.call_tool("debug_stop", {"session_id": sid})
+                )
+                assert closed["ok"] is True
+
+
+@pytest.mark.asyncio
+async def test_mcp_streamable_http_end_to_end() -> None:
+    port = _free_port()
+    mcp, mgr = create_mcp_server()
+    app = mcp.streamable_http_app(streamable_http_path="/mcp", host="127.0.0.1")
+
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    server = uvicorn.Server(config)
+    serve_task = asyncio.create_task(server.serve())
+
+    # Wait until server starts accepting connections
+    for _ in range(50):
+        if server.started:
+            break
+        await asyncio.sleep(0.05)
+    assert server.started, "Streamable HTTP server did not start in time"
+
+    try:
+        url = f"http://127.0.0.1:{port}/mcp"
+        async with streamable_http_client(url) as (read_stream, write_stream):
+            async with ClientSession(read_stream, write_stream) as session:
+                await session.initialize()
+
+                tools = await session.list_tools()
+                names = {t.name for t in tools.tools}
+                assert EXPECTED_TOOLS.issubset(names)
+
+                started = _extract_tool_json(
+                    await session.call_tool(
+                        "debug_start",
+                        {
+                            "mode": "launch",
+                            "binary": str(BIN_DIR / "target_heap"),
+                            "gdbinit_mode": "pwndbg_only",
+                        },
+                    )
+                )
+                assert started["ok"] is True
+                sid = started["session_id"]
+
+                try:
+                    await session.call_tool(
+                        "debug_breakpoints",
+                        {
+                            "session_id": sid,
+                            "action": "add",
+                            "specs": [{"location": "heap_inspect_point"}],
+                        },
+                    )
+                    run_res = _extract_tool_json(
+                        await session.call_tool(
+                            "debug_run",
+                            {"session_id": sid, "action": "run", "profile": "minimal"},
+                        )
+                    )
+                    assert run_res["ok"] is True
+                    assert run_res["stop_reason"] == "breakpoint"
+
+                    heap_sum = _extract_tool_json(
+                        await session.call_tool(
+                            "inspect_heap",
+                            {"session_id": sid, "view": "summary"},
+                        )
+                    )
+                    assert heap_sum["ok"] is True
+                    assert heap_sum["initialized"] is True
+                    assert heap_sum["non_empty_bins"]["tcache"] >= 1
+                finally:
+                    await session.call_tool("debug_stop", {"session_id": sid})
+    finally:
+        server.should_exit = True
+        await serve_task
+        mgr.close_all()
+
+
+def test_http_app_builds_with_and_without_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AGENTIC_PWNDBG_TOKEN", raising=False)
+    app1, mgr1 = build_http_app(host="0.0.0.0")
+    try:
+        assert app1 is not None
+    finally:
+        mgr1.close_all()
+
+    app2, mgr2 = build_http_app(host="0.0.0.0", auth_token="optional-token")
+    try:
+        assert app2 is not None
+    finally:
+        mgr2.close_all()
+
