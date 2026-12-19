@@ -69,6 +69,63 @@ def _coerce_scalar_str(value: Any) -> Any:
     return value
 
 
+class DriverRelease(BaseModel):
+    """Zero-race release trigger fired immediately after GDB resumes an attached/running inferior."""
+
+    model_config = ConfigDict(extra="allow")
+
+    stdin: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
+        default=None,
+        description="Payload written to the session's managed `driver_cmd` stdin once GDB resumes (alias: `stdin_data`).",
+    )
+    encoding: Literal["utf-8", "hex", "base64"] | None = Field(
+        default=None,
+        description="Encoding of `stdin`: 'utf-8' (default), 'hex', or 'base64'.",
+    )
+    append_newline: bool | None = Field(
+        default=None,
+        description="Append '\\n' after decoded `stdin` payload.",
+    )
+    signal_pid: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
+        default=None,
+        description="Positive PID (integer or decimal string) or `'driver'` to signal once GDB resumes.",
+    )
+    signal: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
+        default=None,
+        description="Signal name (e.g. `'SIGCONT'`, `'SIGUSR1'`) or number; defaults to `'SIGCONT'` if stopped else `'SIGUSR1'`.",
+    )
+    touch_file: str | None = Field(
+        default=None,
+        description="Filesystem flag path to atomically create/touch once GDB resumes.",
+    )
+    write_file: str | None = Field(
+        default=None,
+        description="Filesystem path to atomically write `content` to once GDB resumes.",
+    )
+    fifo_path: str | None = Field(
+        default=None,
+        description="Named FIFO path to write `content` (default `'go\\n'`) to once GDB resumes.",
+    )
+    content: str | None = Field(
+        default=None,
+        description="UTF-8 content written by `write_file` or `fifo_path`.",
+    )
+    delay_ms: int | None = Field(
+        default=None,
+        description="Post-continue delay in milliseconds before firing the release trigger (default 40, range 0-5000).",
+    )
+
+    def to_payload(self) -> dict[str, Any]:
+        raw = self.model_dump(exclude_none=True)
+        sig_pid = raw.get("signal_pid")
+        if isinstance(sig_pid, str) and sig_pid != "driver" and sig_pid.isascii() and sig_pid.isdecimal():
+            raw["signal_pid"] = int(sig_pid)
+        sig_val = raw.get("signal")
+        if isinstance(sig_val, str) and sig_val.isascii() and sig_val.isdecimal():
+            raw["signal"] = int(sig_val)
+        return raw
+
+
 AutoContinueOption = Annotated[
     Literal["auto", "true", "false"],
     BeforeValidator(_coerce_auto_continue),
@@ -96,7 +153,8 @@ class ScenarioStep(BaseModel):
             "Step operation: 'send', 'expect', 'expect_and_send', 'read_io', 'run', 'continue', "
             "'continue_until_stdin', 'restart', 'start', 'starti', 'step_in', 'step_over', 'stepi', "
             "'nexti', 'finish', 'breakpoint', 'eval', 'inspect_context', 'inspect_memory', "
-            "'inspect_layout', 'inspect_heap', 'exec_raw', 'assert_output', 'assert_expr', 'assert_mem'."
+            "'inspect_layout', 'inspect_heap', 'exec_raw', 'assert_output', 'assert_expr', 'assert_mem', "
+            "'release_driver', 'driver_send'."
         ),
     )
     data: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
@@ -227,17 +285,24 @@ class ScenarioStep(BaseModel):
         default=None,
         description="Raw GDB/pwndbg command for `exec_raw` step.",
     )
+    release_driver: DriverRelease | None = Field(
+        default=None,
+        description="Optional zero-race driver release action fired once GDB resumes during an execution step (or standalone `release_driver` step).",
+    )
 
 _SERVER_INSTRUCTIONS = """\
 agentic-pwndbg provides a persistent, structured GDB + pwndbg debugging session.
 Prefer high-density workflows to minimize turns and token usage:
-1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching + automatic `.debug` symbol pairing by GNU Build-ID, accurate target `checksec`, `main_arena_addr` persistence, and `auto_run=True` (jumps directly to the first stdin read without SIGINT). `follow_fork_mode` defaults to `"parent"`.
-2. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; use `inspect_memory(mode="raw")` for lossless hex/word reads without NUL truncation.
-3. Avoid waiting for full timeouts or SIGINT churn: use `debug_run(action="continue_until_stdin")` (zero-SIGINT syscall entry stop at `read(0)`), `until_output="..."`, or `until_idle_ms=150`. `debug_io` defaults `auto_continue="auto"` (auto-continues when `paused_reason="waiting_stdin"`, refuses to silently pass user breakpoints with `error.code="needs_continue"`).
-4. Use `debug_scenario` to chain multi-step workflows (`send`/`expect`/`expect_and_send` with `auto_continue="auto"`, variable `extract`, `data_expr`, and `assert_*`) in 1 call.
-5. `inspect_heap` works on stripped libc across glibc 2.23–2.39+ via automatic `.debug` Build-ID matching and heuristic `main_arena` discovery (`has_tcache=false` on glibc < 2.26): use `view="tcache"`, `view="bins"`, `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"`, or `debug_heap_trace` for malloc/free timelines.
-6. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, and auto-infers untyped global pointer arrays like `notebook[0]`.
-7. `find_gadgets` performs structured ROP gadget search over the session's loaded libc/pie/ld (or a static `path`; x86_64/x86/aarch64), with semantic presets (`pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory access, clobbers, `stack_delta`, opt-in bounded `semantic` expression), module-relative offsets and live byte verification. Prefer it over manually grepping opcode bytes with `inspect_memory(mode='search')` or shelling out to ROPgadget. Pass `debug_start(..., prebuild_gadget_index=true)` to warm the gadget cache in the background.
+1. Start once with `debug_start`:
+   - `mode="launch"`: supports custom `libc_path` / `library_path` + auto loader matching + automatic `.debug` symbol pairing by GNU Build-ID, accurate target `checksec`, `main_arena_addr` persistence, startup `breakpoints`, and `auto_run="until_stdin"` (jumps directly to the first stdin read without SIGINT). `follow_fork_mode` defaults to `"parent"`.
+   - `mode="attach"`: attach by `pid`, `pid_file`, `process_name`, or managed `driver_cmd` (auto-spawns your driver script, waits for `driver_ready_regex`/child target, attaches GDB, loads debuginfo, arms `breakpoints`, and returns `bases`/`pc`/`location` in 1 call). Pair with `release_driver` on `debug_run`/`debug_trace`/`debug_heap_trace`/`debug_scenario` (`stdin`, `signal_pid`, `touch_file`, `write_file`, `fifo_path`) to wake the driver right after GDB resumes — zero temp-file polling or `sleep` hacks.
+2. Module-scoped symbolic address expressions work everywhere (`inspect_memory`, `debug_breakpoints`, `debug_run`, `debug_trace`, `inspect_heap`, `eval_batch`): use `libc!__malloc_hook-0x30`, `libc!_int_malloc+0x120`, `libc!main_arena`, `pie!main+0x20`, `libc+0x945f1`, `heap+0x290`, or compound expressions like `*(void**)(libc!__free_hook)` — resolved strictly against the mapped module's ELF/debuginfo without manual base arithmetic.
+3. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; use `inspect_memory(mode="raw")` for lossless hex/word reads without NUL truncation (now includes `symbolic` and `nearest_symbol`).
+4. Avoid waiting for full timeouts or SIGINT churn: use `debug_run(action="continue_until_stdin")` (zero-SIGINT syscall entry stop at `read(0)`), `until_output="..."`, or `until_idle_ms=150`. `debug_io` defaults `auto_continue="auto"` (auto-continues when `paused_reason="waiting_stdin"`, refuses to silently pass user breakpoints with `error.code="needs_continue"`).
+5. Use `debug_scenario` to chain multi-step workflows (`send`/`expect`/`expect_and_send` with `auto_continue="auto"`, `driver_send`/`release_driver`, variable `extract`, `data_expr`, and `assert_*`) in 1 call.
+6. `inspect_heap` works on stripped libc across glibc 2.23–2.39+ via automatic `.debug` Build-ID matching and heuristic `main_arena` discovery (`has_tcache=false` on glibc < 2.26): use `view="tcache"`, `view="bins"`, `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"`, or `debug_heap_trace` for malloc/free timelines.
+7. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, `sym('libc!malloc')`, and auto-infers untyped global pointer arrays like `notebook[0]`.
+8. `find_gadgets` performs structured ROP gadget search over the session's loaded libc/pie/ld (or a static `path`; x86_64/x86/aarch64), with semantic presets (`pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory access, clobbers, `stack_delta`, opt-in bounded `semantic` expression), module-relative offsets and live byte verification. Pass `debug_start(..., prebuild_gadget_index=true)` to warm the gadget cache in the background.
 """
 
 
@@ -322,12 +387,13 @@ def create_mcp_server(
         name="debug_start",
         description=(
             "Start a persistent GDB + pwndbg debug session (launch, attach, core, remote, or rr_replay). "
-            "Supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader and "
-            "matching `.debug` symbol file by GNU Build-ID), returns real target ELF `checksec`, `libc_build_id`/`ld_build_id`, "
-            "and GLIBC ABI compatibility. `follow_fork_mode` defaults to `'parent'` (overriding pwndbg's `'child'` default). "
-            "Set `auto_run=True` (or `'until_stdin'`/`'run'`/`'start'`/`'starti'`) to start immediately and stop at the first "
-            "stdin read without SIGINT. Pass `main_arena_addr` (e.g. `'libc+0x3c4b20'`) to persist across `inspect_heap` calls "
-            "and restarts. Set `prebuild_gadget_index=true` to warm the `find_gadgets` cache in a background thread."
+            "Launch mode supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader and "
+            "matching `.debug` symbol file by GNU Build-ID), accurate target ELF `checksec`, `libc_build_id`/`ld_build_id`, "
+            "`auto_run='until_stdin'` (zero-SIGINT), and `follow_fork_mode='parent'`. "
+            "Attach mode supports `pid`, `pid_file`, `process_name`, or managed `driver_cmd` (spawns your driver script, waits "
+            "for `driver_ready_regex`/target child, attaches GDB, loads debuginfo, and returns `bases`/`pc`/`location`). "
+            "Pass `breakpoints` to arm breakpoints (including `libc!_int_malloc+0x120`, `pie!main+0x10`) in the same call, "
+            "`main_arena_addr` to persist across `inspect_heap` calls, and `prebuild_gadget_index=true` to warm the gadget cache."
         ),
     )
     async def debug_start(
@@ -342,6 +408,42 @@ def create_mcp_server(
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         pid: int | None = None,
+        pid_file: Annotated[
+            str | None,
+            Field(description="For `mode='attach'`: path to a file containing the target PID (waits up to `attach_timeout_ms`)."),
+        ] = None,
+        process_name: Annotated[
+            str | None,
+            Field(description="For `mode='attach'`: target process name/comm/basename to discover in `/proc` (or descendant of `driver_cmd`)."),
+        ] = None,
+        attach_timeout_ms: Annotated[
+            int,
+            Field(description="Max ms to wait for `pid_file` or `process_name` during `mode='attach'` (default 5000)."),
+        ] = 5000,
+        driver_cmd: Annotated[
+            list[str] | None,
+            Field(description="For `mode='attach'`: managed external driver command (e.g. `['python3', 'drive.py']`) spawned and owned by the session; pair with `release_driver` on `debug_run`."),
+        ] = None,
+        driver_cwd: Annotated[
+            str | None,
+            Field(description="Working directory for `driver_cmd` (defaults to `cwd`)."),
+        ] = None,
+        driver_env: Annotated[
+            dict[str, str] | None,
+            Field(description="Extra environment variables merged into `driver_cmd`."),
+        ] = None,
+        driver_ready_regex: Annotated[
+            str | None,
+            Field(description="Regex awaited in `driver_cmd` stdout/stderr before attaching; if it defines `(?P<pid>\\d+)` or capture group 1 of digits, attaches to that PID."),
+        ] = None,
+        driver_timeout_ms: Annotated[
+            int,
+            Field(description="Max ms to wait for `driver_cmd` to become ready (default 10000)."),
+        ] = 10000,
+        breakpoints: Annotated[
+            list[dict[str, Any]] | None,
+            Field(description="Optional breakpoint/watchpoint specs to arm immediately after launch/attach (same format as `debug_breakpoints.specs`, supports `module!symbol±offset`)."),
+        ] = None,
         core: str | None = None,
         remote: str | None = None,
         gdbinit_mode: Literal["pwndbg_only", "user_default", "plain_gdb"] = "pwndbg_only",
@@ -352,7 +454,7 @@ def create_mcp_server(
         main_arena_addr: Annotated[
             str | None,
             Field(
-                description="Optional `main_arena` address or relative expression (e.g. 'libc+0x3c4b20') persisted across inspect_heap calls and restarts."
+                description="Optional `main_arena` address or relative expression (e.g. 'libc+0x3c4b20', 'libc!main_arena') persisted across inspect_heap calls and restarts."
             ),
         ] = None,
         auto_run: Annotated[
@@ -382,6 +484,15 @@ def create_mcp_server(
                 env=env,
                 cwd=cwd,
                 pid=pid,
+                pid_file=pid_file,
+                process_name=process_name,
+                attach_timeout_ms=attach_timeout_ms,
+                driver_cmd=driver_cmd,
+                driver_cwd=driver_cwd,
+                driver_env=driver_env,
+                driver_ready_regex=driver_ready_regex,
+                driver_timeout_ms=driver_timeout_ms,
+                breakpoints=breakpoints,
                 core=core,
                 remote=remote,
                 gdbinit_mode=gdbinit_mode,
@@ -570,7 +681,7 @@ def create_mcp_server(
         until_pc: Annotated[
             str | None,
             Field(
-                description="Optional target PC expression/address/symbol (e.g. `'main+0x20'`, `'pie+0x1234'`) to set a temporary breakpoint and run until."
+                description="Optional target PC expression/address/symbol (e.g. `'main+0x20'`, `'pie+0x1234'`, `'libc!_int_malloc+0x120'`) to set a temporary breakpoint and run until."
             ),
         ] = None,
         until_stdin: Annotated[
@@ -589,6 +700,12 @@ def create_mcp_server(
             int | None,
             Field(description="Stop execution after inferior stdout is idle for this many milliseconds."),
         ] = None,
+        release_driver: Annotated[
+            DriverRelease | None,
+            Field(
+                description="Optional zero-race driver release action fired immediately after GDB resumes (`stdin`, `signal_pid`+`signal`, `touch_file`, `write_file`+`content`, `fifo_path`)."
+            ),
+        ] = None,
         count: int = 1,
         timeout_ms: int = 10000,
         profile: Literal["minimal", "standard", "pwn", "source"] = "standard",
@@ -596,6 +713,8 @@ def create_mcp_server(
         include: list[str] | None = None,
         verbose_on_wait: bool = False,
     ) -> dict[str, Any]:
+        rel_payload = release_driver.to_payload() if release_driver is not None else None
+
         def _do() -> dict[str, Any]:
             if action == "restart":
                 return mgr.restart_session(
@@ -604,6 +723,7 @@ def create_mcp_server(
                     profile=profile,
                     timeout_ms=timeout_ms,
                     until_stdin=until_stdin,
+                    release_driver=rel_payload,
                 )
             session = mgr.get_session(session_id)
             return session.call(
@@ -624,6 +744,7 @@ def create_mcp_server(
                 until_output=until_output,
                 until_output_regex=until_output_regex,
                 until_idle_ms=until_idle_ms,
+                release_driver=rel_payload,
             )
 
         return await _run_tool("debug_run", mgr, _do, session_id=session_id)
@@ -665,7 +786,12 @@ def create_mcp_server(
             Field(description="Optional initial scenario variables available to `data_expr` and `assert_expr`."),
         ] = None,
     ) -> dict[str, Any]:
-        step_dicts = [s.model_dump(exclude_none=True) for s in steps]
+        step_dicts: list[dict[str, Any]] = []
+        for s in steps:
+            d = s.model_dump(exclude_none=True)
+            if s.release_driver is not None:
+                d["release_driver"] = s.release_driver.to_payload()
+            step_dicts.append(d)
         return await _run_tool(
             "debug_scenario",
             mgr,
@@ -682,7 +808,10 @@ def create_mcp_server(
         name="debug_breakpoints",
         description=(
             "Batch add, remove, toggle, or list breakpoints, hardware watchpoints, and catchpoints. "
-            "Location formats: symbol (`main`), hex addr (`0x400d81` or `*0x400d81`), relative (`pie+0x1234`, `libc+0x21a000`), or `file:line`."
+            "Location formats: module-scoped symbol (`libc!_int_malloc+0x120`, `libc!__free_hook`, `pie!main+0x10`, `ld!_dl_fixup`), "
+            "relative base (`pie+0x1234`, `libc+0x945f1`, `heap+0x290`), symbol (`main`), hex addr (`0x400d81`), or `file:line`. "
+            "Watchpoints (`kind='watch'|'rwatch'|'awatch'`) automatically dereference symbolic addresses (e.g. `libc!__free_hook`) "
+            "and each added breakpoint returns `resolved_addr` and `symbolic`."
         ),
     )
     async def debug_breakpoints(
@@ -720,7 +849,13 @@ def create_mcp_server(
         max_hits: int = 20,
         timeout_ms: int = 10000,
         start_action: Literal["continue", "run"] = "continue",
+        release_driver: Annotated[
+            DriverRelease | None,
+            Field(description="Optional zero-race driver release action fired once GDB resumes."),
+        ] = None,
     ) -> dict[str, Any]:
+        rel_payload = release_driver.to_payload() if release_driver is not None else None
+
         def _do() -> dict[str, Any]:
             session = mgr.get_session(session_id)
             return session.call(
@@ -733,6 +868,7 @@ def create_mcp_server(
                 },
                 timeout_ms=timeout_ms,
                 interrupt_on_timeout=True,
+                release_driver=rel_payload,
             )
 
         return await _run_tool("debug_trace", mgr, _do, session_id=session_id)
@@ -758,7 +894,13 @@ def create_mcp_server(
         caller_filter: str | None = None,
         until_output: str | None = None,
         until_idle_ms: int | None = None,
+        release_driver: Annotated[
+            DriverRelease | None,
+            Field(description="Optional zero-race driver release action fired once GDB resumes."),
+        ] = None,
     ) -> dict[str, Any]:
+        rel_payload = release_driver.to_payload() if release_driver is not None else None
+
         def _do() -> dict[str, Any]:
             session = mgr.get_session(session_id)
             return session.call(
@@ -774,6 +916,7 @@ def create_mcp_server(
                 interrupt_on_timeout=True,
                 until_output=until_output,
                 until_idle_ms=until_idle_ms,
+                release_driver=rel_payload,
             )
 
         return await _run_tool("debug_heap_trace", mgr, _do, session_id=session_id)
@@ -836,7 +979,10 @@ def create_mcp_server(
         description=(
             "Inspect process memory via pwndbg `telescope` (recursive pointer chains), `hexdump`, "
             "`raw` (lossless `bytes_hex`, `bytes_b64`, and endian-aware `words_hex` without NUL truncation), "
-            "`disasm`, or permission/mapping-filtered `search` (string, hex, or int)."
+            "`disasm`, or permission/mapping-filtered `search` (string, hex, or int). "
+            "`address` accepts module-scoped symbols (`libc!__malloc_hook-0x30`, `libc!main_arena`, `pie!main+0x10`), "
+            "relative bases (`libc+0x945f1`, `heap+0x290`), compound expressions (`*(void**)(libc!__free_hook)`), or hex. "
+            "Responses include `symbolic` (`module+offset`) and `nearest_symbol`."
         ),
     )
     async def inspect_memory(

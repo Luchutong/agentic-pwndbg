@@ -7,13 +7,17 @@ Strictly stdlib + `gdb` + optional `pwndbg` only.
 
 from __future__ import annotations
 
+import os
 import re
+from functools import cached_property, lru_cache
 from typing import Any
 
 import gdb
 
 from agentic_pwndbg.bridge import gdb_fallback as fb
-from agentic_pwndbg.elf_reader import ElfFile
+from agentic_pwndbg.elf_reader import PT_LOAD, ElfFile, Symbol
+
+_STT_TLS = 6
 
 try:
     import pwndbg  # type: ignore[import-not-found]
@@ -173,8 +177,6 @@ def get_bases(
     # 3. pwndbg.aglib.elf.exe() ONLY when it is not the dynamic loader
     target_pie: int | None = None
     if target_binary:
-        import os
-
         real_target = os.path.realpath(target_binary)
         target_name = os.path.basename(real_target)
         for m in mappings:
@@ -519,35 +521,27 @@ def _sanitize_symbolic_fallback_reason(exc: Exception) -> str:
 
 def _libc_rw_segments_and_malloc_hook() -> tuple[list[tuple[int, int]], int | None]:
     """Return writable libc VMA ranges and runtime `__malloc_hook` address (if exported in dynsym)."""
-    from agentic_pwndbg.elf_reader import ElfFile
-
     mappings = get_vmmap()
+    libc_path = next((m["objfile"] for m in mappings if is_libc_path(m.get("objfile") or "")), None)
+    if libc_path is None:
+        return [], None
+    libc_maps = [m for m in mappings if m.get("objfile") == libc_path]
     rw_segments: list[tuple[int, int]] = []
-    libc_path: str | None = None
-    libc_base: int | None = None
-    for m in mappings:
-        obj = m.get("objfile") or ""
-        name = obj.rsplit("/", 1)[-1].lower()
-        if not name.startswith(("libc.so", "libc-")):
-            continue
-        if libc_path is None:
-            libc_path = obj
-            libc_base = int(m.get("base", m["start"]))
+    for m in libc_maps:
         perms = str(m.get("perms") or "")
         if "r" in perms and "w" in perms:
             rw_segments.append((int(m["start"]), int(m["end"])))
 
-    malloc_hook_addr: int | None = None
-    if libc_path and libc_base is not None:
-        clean_path = libc_path[:-10] if libc_path.endswith(" (deleted)") else libc_path
-        try:
-            elf = ElfFile.from_path(clean_path)
-            sym = elf.resolve_symbol("__malloc_hook")
-            if sym is not None:
-                malloc_hook_addr = libc_base + int(sym.value)
-        except Exception:
-            pass
-    return rw_segments, malloc_hook_addr
+    elf = get_local_elf(libc_path, local=fb.is_local_native_target())
+    if elf is None:
+        return rw_segments, None
+    bias = module_load_bias(elf, libc_maps)
+    start, end = module_address_range(libc_maps, mappings, elf, bias)
+    try:
+        match = module_elf_symbol("__malloc_hook", elf, bias, start, end, module_key="libc")
+    except ThreadLocalSymbolError:
+        return rw_segments, None
+    return rw_segments, match[0] if match is not None else None
 
 
 def inspect_heap(
@@ -1313,31 +1307,172 @@ def _heap_chunk_at(allocator: Any, addr: int) -> dict[str, Any]:
     return {"supported": True, "chunk": info}
 
 
-def get_libc_info() -> dict[str, Any]:
+def is_libc_path(path: str) -> bool:
+    return os.path.basename(path).lower().startswith(("libc.so", "libc-"))
+
+
+def is_loader_path(path: str) -> bool:
+    name = os.path.basename(path).lower()
+    return name.startswith("ld-linux") or (name.startswith("ld-") and ".so" in name)
+
+
+def is_deleted_mapping(path: str) -> bool:
+    return path.endswith(" (deleted)")
+
+
+class _IndexedElfFile(ElfFile):
+    @cached_property
+    def _symbol_index(self) -> dict[str, list[Symbol]]:
+        return super().all_symbols()
+
+    def all_symbols(self) -> dict[str, list[Symbol]]:
+        return self._symbol_index
+
+
+@lru_cache(maxsize=16)
+def _read_elf(path: str, mtime_ns: int, size: int) -> ElfFile:
+    return _IndexedElfFile.from_path(path)
+
+
+def get_local_elf(path: str, *, local: bool) -> ElfFile | None:
+    if not local or not path or is_deleted_mapping(path):
+        return None
+    path = os.path.realpath(path)
+    try:
+        if os.path.isfile(path):
+            stat = os.stat(path)
+            return _read_elf(path, stat.st_mtime_ns, stat.st_size)
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def get_libc_debuginfo(
+    path: str,
+    elf: ElfFile | None,
+    *,
+    local: bool,
+    debug_path: str | None = None,
+    build_id: str | None = None,
+) -> ElfFile | None:
+    if not local or is_deleted_mapping(path):
+        return None
+    if debug_path:
+        mapped_id = elf.build_id if elf is not None else None
+        if not build_id or build_id == mapped_id:
+            debug = get_local_elf(debug_path, local=local)
+            if debug is not None and (not mapped_id or debug.build_id == mapped_id):
+                return debug
+
+    # GDB can also load a host-installed separate debug file via a build ID or debuglink.
+    mapped_path = os.path.realpath(path)
+    for obj in gdb.objfiles():
+        owner = getattr(obj, "owner", None)
+        if owner and owner.filename and os.path.realpath(owner.filename) == mapped_path:
+            debug = get_local_elf(obj.filename or "", local=local)
+            if debug is not None:
+                return debug
+    return None
+
+
+def module_load_bias(elf: ElfFile | None, mappings: list[dict[str, Any]]) -> int:
+    base = min(m.get("base", m["start"]) for m in mappings)
+    if elf is None:
+        return base
+    bias = elf.load_bias_from_mappings(mappings)
+    return bias if bias is not None else (base if elf.is_pie else 0)
+
+
+def module_address_range(
+    mappings: list[dict[str, Any]],
+    vmmap: list[dict[str, Any]],
+    elf: ElfFile | None,
+    load_bias: int,
+) -> tuple[int, int]:
+    start = min(m["start"] for m in mappings)
+    end = max(m["end"] for m in mappings)
+    if elf is not None:
+        # The zero-filled tail of the last PT_LOAD can live in an adjacent anonymous VMA.
+        for seg in elf.segments:
+            seg_start = load_bias + seg.vaddr
+            seg_end = seg_start + seg.memsz
+            if seg.type == PT_LOAD and seg.memsz > seg.filesz and seg_start <= end < seg_end:
+                for m in vmmap:
+                    if m["start"] == end and not m.get("objfile"):
+                        end = min(m["end"], seg_end)
+                        break
+    return start, end
+
+
+def module_gdb_symbol(name: str, start: int, end: int) -> int | None:
+    if not re.fullmatch(r"[A-Za-z_.$][\w.$@]*", name):
+        return None
+    try:
+        val = gdb.parse_and_eval(f"&'{name}'")
+        addr = int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
+    except (gdb.error, TypeError, ValueError):
+        return None
+    return addr if start <= addr < end else None
+
+
+class ThreadLocalSymbolError(ValueError):
+    """An ELF symbol requires GDB to compute a thread-specific address."""
+
+
+def module_tls_symbol(name: str, path: str) -> int | None:
+    if not fb.is_process_alive():
+        return None
+    mapped_path = os.path.realpath(path)
+    for obj in gdb.objfiles():
+        module = getattr(obj, "owner", None) or obj
+        if not module.filename or os.path.realpath(module.filename) != mapped_path:
+            continue
+        try:
+            # GDB evaluates the symbol in the selected thread and keeps the lookup objfile-scoped.
+            symbol = obj.lookup_global_symbol(name) or obj.lookup_static_symbol(name)
+            if symbol is not None:
+                return int(symbol.value().address)
+        except (AttributeError, gdb.error, RuntimeError, TypeError, ValueError):
+            continue
+    return None
+
+
+def module_elf_symbol(
+    name: str, elf: ElfFile | None, bias: int, start: int, end: int, *, module_key: str
+) -> tuple[int, str] | None:
+    if elf is not None and (symbol := elf.resolve_symbol(name)) is not None:
+        if symbol.type == _STT_TLS:
+            raise ThreadLocalSymbolError(
+                f"Symbol '{module_key}!{name}' is thread-local (STT_TLS) and cannot be resolved "
+                "from static ELF offset"
+            )
+        addr = bias + symbol.value
+        if start <= addr < end:
+            return addr, symbol.source
+    return None
+
+
+def get_libc_info(
+    mappings: list[dict[str, Any]] | None = None,
+    *,
+    debug_path: str | None = None,
+    build_id: str | None = None,
+    local: bool | None = None,
+) -> dict[str, Any]:
     """Return structured info about the loaded libc (path, version, base, key symbols).
 
     Symbol offsets are read from the loaded libc ELF's dynsym/symtab so resolution
     stays scoped to the session's libc instead of GDB's global (weak) symbol lookup.
     """
-    mappings = get_vmmap()
+    mappings = mappings if mappings is not None else get_vmmap()
+    if local is None:
+        local = fb.is_local_native_target()
     bases = get_bases(mappings)
     libc_base = bases.get("libc")
-    libc_path = None
-    libc_start = None
-    libc_end = None
-    for m in mappings:
-        obj = m.get("objfile") or ""
-        name = obj.rsplit("/", 1)[-1]
-        if name.startswith(("libc.so", "libc-")):
-            if libc_path is None:
-                libc_path = obj
-            start = int(m["start"])
-            end = int(m["end"])
-            libc_start = start if libc_start is None else min(libc_start, start)
-            libc_end = end if libc_end is None else max(libc_end, end)
+    libc_path = next((m["objfile"] for m in mappings if is_libc_path(m.get("objfile") or "")), None)
 
     version = None
-    if HAS_PWNDBG and pwndbg_libc is not None:
+    if HAS_PWNDBG and pwndbg_libc is not None and not is_deleted_mapping(libc_path or ""):
         try:
             v = pwndbg_libc.version()
             if v:
@@ -1345,59 +1480,52 @@ def get_libc_info() -> dict[str, Any]:
         except Exception:
             pass
 
-    elf = None
-    if libc_path:
-        clean_path = libc_path
-        if clean_path.endswith(" (deleted)"):
-            clean_path = clean_path[: -len(" (deleted)")]
-        try:
-            elf = ElfFile.from_path(clean_path)
-        except Exception:
-            elf = None
-
+    elf = get_local_elf(libc_path or "", local=local)
     symbols: dict[str, Any] = {}
     resolution_parts: set[str] = set()
-    for sym in ("puts", "printf", "system", "read", "write", "malloc", "free", "execve", "exit"):
-        handled = False
-        if elf is not None:
-            elf_sym = elf.resolve_symbol(sym)
-            if elf_sym is not None:
-                entry: dict[str, Any] = {"offset": hex(elf_sym.value), "source": elf_sym.source}
-                if libc_base is not None:
-                    entry["addr"] = hex(libc_base + elf_sym.value)
-                symbols[sym] = entry
-                resolution_parts.add("elf")
-                handled = True
-        if handled:
-            continue
-        if not fb.is_process_alive():
-            continue
-        try:
-            val = gdb.parse_and_eval(f"&{sym}")
-            addr = int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
-        except Exception:
-            continue
-        # Never let a global weak symbol resolve into ld.so or another module.
-        if libc_start is not None and libc_end is not None and not (libc_start <= addr < libc_end):
-            continue
-        entry = {"addr": hex(addr), "source": "gdb_fallback"}
-        if libc_base is not None and addr >= libc_base:
-            entry["offset"] = hex(addr - libc_base)
-        symbols[sym] = entry
-        resolution_parts.add("gdb_fallback")
+    if libc_path:
+        libc_maps = [m for m in mappings if m.get("objfile") == libc_path]
+        if libc_base is None:
+            libc_base = min(m.get("base", m["start"]) for m in libc_maps)
+        bias = module_load_bias(elf, libc_maps)
+        start, end = module_address_range(libc_maps, mappings, elf, bias)
+        debug = get_libc_debuginfo(libc_path, elf, local=local, debug_path=debug_path, build_id=build_id)
+        key_symbols = ("puts", "printf", "system", "read", "write", "malloc", "free", "execve", "exit")
+        allocator_symbols = (
+            "main_arena", "_int_malloc", "_int_free", "__malloc_hook", "__free_hook",
+            "__memalign_hook", "__realloc_hook", "environ",
+        )
+        for name in (*key_symbols, *allocator_symbols):
+            try:
+                match = module_elf_symbol(
+                    name, elf, bias, start, end, module_key="libc",
+                ) or module_elf_symbol(name, debug, bias, start, end, module_key="libc")
+            except ThreadLocalSymbolError:
+                continue
+            if match is not None:
+                addr, source = match
+            else:
+                addr = module_gdb_symbol(name, start, end)
+                if addr is None:
+                    continue
+                source = "gdb_fallback"
+            # Preserve the aggregate source for the original set of key symbols.
+            if name in key_symbols:
+                resolution_parts.add("elf" if match is not None else source)
+            symbols[name] = {"addr": hex(addr), "offset": hex(addr - libc_base), "source": source}
 
-    # Locate "/bin/sh" string in libc if mapped
-    if libc_base is not None and fb.is_process_alive():
-        try:
-            sh_res = search_memory(b"/bin/sh\x00", mapping_filter="libc", limit=1)
-            if sh_res.get("hits"):
-                hit_addr = int(sh_res["hits"][0]["addr"], 16)
-                symbols["/bin/sh"] = {
-                    "addr": hex(hit_addr),
-                    "offset": hex(hit_addr - libc_base),
-                }
-        except Exception:
-            pass
+        if fb.is_process_alive():
+            try:
+                sh_res = search_memory(b"/bin/sh\x00", mapping_filter=libc_path, limit=1)
+                if sh_res.get("hits"):
+                    hit_addr = int(sh_res["hits"][0]["addr"], 16)
+                    if start <= hit_addr < end:
+                        symbols["/bin/sh"] = {
+                            "addr": hex(hit_addr),
+                            "offset": hex(hit_addr - libc_base),
+                        }
+            except Exception:
+                pass
 
     if not resolution_parts:
         symbol_resolution = "unavailable"
@@ -1412,14 +1540,11 @@ def get_libc_info() -> dict[str, Any]:
     ld_build_id: str | None = None
     for m in mappings:
         obj = m.get("objfile") or ""
-        name = obj.rsplit("/", 1)[-1]
-        if name.startswith(("ld-linux", "ld-")):
+        if is_loader_path(obj):
             ld_path = obj
-            clean_ld = obj[:-10] if obj.endswith(" (deleted)") else obj
-            try:
-                ld_build_id = ElfFile.from_path(clean_ld).build_id
-            except Exception:
-                pass
+            ld_elf = get_local_elf(obj, local=local)
+            if ld_elf is not None:
+                ld_build_id = ld_elf.build_id
             break
 
     out_libc: dict[str, Any] = {

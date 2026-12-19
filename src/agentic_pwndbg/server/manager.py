@@ -13,9 +13,46 @@ from pathlib import Path
 from typing import Any
 
 from agentic_pwndbg import protocol
+from agentic_pwndbg.bridge.addr import expand_symbolic_tokens, parse_module_symbol
 from agentic_pwndbg.server import elf_inspect
+from agentic_pwndbg.server.attach_sync import (
+    ManagedDriver,
+    fire_driver_release,
+    validate_release_driver,
+    wait_for_target_pid,
+)
 from agentic_pwndbg.server.inferior_io import format_escaped_preview
 from agentic_pwndbg.server.session import GdbSession
+
+_MAPPED_BASES = dict.fromkeys(("pie", "libc", "ld", "heap", "stack"), 0)
+
+
+def _split_startup_breakpoints(
+    specs: list[dict[str, Any]], *, executable_loaded: bool
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Prepare breakpoints using the loaded executable and defer live mapping references."""
+    before_run = []
+    after_run = []
+    for spec in specs:
+        location = spec.get("location")
+        kind = spec.get("kind") or "breakpoint"
+        if not isinstance(location, str) or kind not in ("breakpoint", "watch", "rwatch", "awatch"):
+            before_run.append(spec)
+            continue
+
+        expr = location.strip().removeprefix("*").strip()
+        symbol = parse_module_symbol(expr)
+        if executable_loaded and symbol is not None and symbol[0] == "pie":
+            # GDB can relocate executable symbols when the inferior starts.
+            _, name, offset = symbol
+            address = f"((char *)&'{name}' + ({offset}))"
+            location = f"*{address}" if kind == "breakpoint" else f"*(void **){address}"
+            before_run.append({**spec, "location": location})
+        elif expand_symbolic_tokens(expr, _MAPPED_BASES, lambda _module, _name: 0) != expr:
+            after_run.append(spec)
+        else:
+            before_run.append(spec)
+    return before_run, after_run
 
 
 def _resolve_launch_spec(
@@ -238,6 +275,15 @@ class SessionManager:
         env: dict[str, str] | None = None,
         cwd: str | None = None,
         pid: int | None = None,
+        pid_file: str | None = None,
+        process_name: str | None = None,
+        attach_timeout_ms: int = 5000,
+        driver_cmd: list[str] | None = None,
+        driver_cwd: str | None = None,
+        driver_env: dict[str, str] | None = None,
+        driver_ready_regex: str | None = None,
+        driver_timeout_ms: int = 10000,
+        breakpoints: list[dict[str, Any]] | None = None,
         core: str | None = None,
         remote: str | None = None,
         gdbinit_mode: str = "pwndbg_only",
@@ -270,6 +316,21 @@ class SessionManager:
             raise ValueError(
                 "'binary' (or 'target_binary') is required for mode='launch'"
             )
+
+        run_mode = None
+        if mode == "launch":
+            if isinstance(auto_run, str):
+                auto_run = auto_run.strip().lower()
+                if auto_run in ("false", "0", "no", "none", "off", ""):
+                    auto_run = False
+                elif auto_run in ("true", "1", "yes"):
+                    auto_run = True
+            if auto_run:
+                run_mode = "until_stdin" if auto_run is True else str(auto_run)
+                if run_mode not in ("until_stdin", "run", "start", "starti"):
+                    raise ValueError(
+                        f"Unsupported auto_run: {auto_run!r} (expected bool or 'until_stdin'|'run'|'start'|'starti')"
+                    )
 
         effective_follow_fork = follow_fork_mode or "parent"
         if effective_follow_fork not in ("parent", "child"):
@@ -338,48 +399,82 @@ class SessionManager:
             gdbinit_mode=gdbinit_mode,
             pwndbg_path=pwndbg_path,
         )
-        init_payload: dict[str, Any] = {
-            "mode": mode,
-            "binary": launch_binary,
-            "target_binary": resolved_target,
-            "symbol_files": list(symbol_files or []),
-            "libc_debuginfo_path": auto_matched_debuginfo["path"] if auto_matched_debuginfo else None,
-            "libc_debuginfo_build_id": auto_matched_debuginfo.get("build_id") if auto_matched_debuginfo else libc_build_id,
-            "main_arena_addr": main_arena_addr,
-            "args": eff_args,
-            "env": dict(env or {}),
-            "cwd": cwd,
-            "pid": pid,
-            "core": core,
-            "remote": remote,
-            "inferior_tty": session.io.slave_path,
-            "follow_fork_mode": effective_follow_fork,
-            "detach_on_fork": detach_on_fork,
-            "ignore_signals": list(ignore_signals) if ignore_signals else None,
-        }
-        session.init_params = {
-            "mode": mode,
-            "binary": binary,
-            "target_binary": target_binary,
-            "ld_path": ld_path,
-            "library_path": library_path,
-            "libc_path": libc_path,
-            "symbol_files": list(symbol_files or []),
-            "main_arena_addr": main_arena_addr,
-            "args": list(args or []),
-            "env": dict(env or {}),
-            "cwd": cwd,
-            "pid": pid,
-            "core": core,
-            "remote": remote,
-            "gdbinit_mode": gdbinit_mode,
-            "pwndbg_path": pwndbg_path,
-            "follow_fork_mode": effective_follow_fork,
-            "detach_on_fork": detach_on_fork,
-            "ignore_signals": list(ignore_signals) if ignore_signals else None,
-        }
-
+        registered = False
         try:
+            init_payload: dict[str, Any] = {
+                "mode": mode,
+                "binary": launch_binary,
+                "target_binary": resolved_target,
+                "symbol_files": list(symbol_files or []),
+                "libc_debuginfo_path": auto_matched_debuginfo["path"] if auto_matched_debuginfo else None,
+                "libc_debuginfo_build_id": auto_matched_debuginfo.get("build_id") if auto_matched_debuginfo else libc_build_id,
+                "main_arena_addr": main_arena_addr,
+                "args": eff_args,
+                "env": dict(env or {}),
+                "cwd": cwd,
+                "pid": pid,
+                "core": core,
+                "remote": remote,
+                "inferior_tty": session.io.slave_path,
+                "follow_fork_mode": effective_follow_fork,
+                "detach_on_fork": detach_on_fork,
+                "ignore_signals": list(ignore_signals) if ignore_signals else None,
+            }
+            session.init_params = {
+                "mode": mode,
+                "binary": binary,
+                "target_binary": target_binary,
+                "ld_path": ld_path,
+                "library_path": library_path,
+                "libc_path": libc_path,
+                "symbol_files": list(symbol_files or []),
+                "main_arena_addr": main_arena_addr,
+                "args": list(args or []),
+                "env": dict(env or {}),
+                "cwd": cwd,
+                "pid": pid,
+                "pid_file": pid_file,
+                "process_name": process_name,
+                "attach_timeout_ms": attach_timeout_ms,
+                "driver_cmd": list(driver_cmd) if driver_cmd is not None else None,
+                "driver_cwd": driver_cwd,
+                "driver_env": dict(driver_env) if driver_env is not None else None,
+                "driver_ready_regex": driver_ready_regex,
+                "driver_timeout_ms": driver_timeout_ms,
+                "breakpoints": [dict(spec) for spec in breakpoints] if breakpoints is not None else None,
+                "core": core,
+                "remote": remote,
+                "gdbinit_mode": gdbinit_mode,
+                "pwndbg_path": pwndbg_path,
+                "follow_fork_mode": effective_follow_fork,
+                "detach_on_fork": detach_on_fork,
+                "ignore_signals": list(ignore_signals) if ignore_signals else None,
+            }
+
+            driver = None
+            if mode == "attach":
+                if driver_cmd is not None:
+                    driver = ManagedDriver(driver_cmd, cwd=driver_cwd or cwd, env=driver_env)
+                    session.driver = driver
+                    if pid is None:
+                        ready = driver.wait_ready(
+                            ready_regex=driver_ready_regex,
+                            target_name=process_name or (os.path.basename(resolved_target) if resolved_target else None),
+                            pid_file=pid_file,
+                            timeout_ms=driver_timeout_ms,
+                        )
+                        init_payload["pid"] = ready["pid"]
+                    elif driver_ready_regex is not None:
+                        driver.wait_ready(
+                            ready_regex=driver_ready_regex,
+                            timeout_ms=driver_timeout_ms,
+                            require_pid=False,
+                        )
+                elif pid is None and (pid_file or process_name):
+                    init_payload["pid"] = wait_for_target_pid(
+                        pid_file=pid_file, process_name=process_name, timeout_ms=attach_timeout_ms
+                    )
+
             session.start()
             init_res = session.call(
                 protocol.METHOD_INIT_TARGET,
@@ -388,146 +483,158 @@ class SessionManager:
                 apply_budget=False,
             )
             if not init_res.get("ok", True):
-                logs = session.recent_gdb_logs()
-                session.close()
                 if isinstance(init_res.get("error"), dict):
-                    init_res["error"].setdefault("gdb_log_tail", logs)
+                    init_res["error"].setdefault("gdb_log_tail", session.recent_gdb_logs())
                 return init_res
-        except Exception:
-            session.close()
-            raise
 
-        with self._lock:
-            self._sessions[session.session_id] = session
-
-        profile = dict(init_res.get("profile") or {})
-        if target_elf_info and not target_elf_info.get("error"):
-            if launched_via_loader:
-                profile["loader_binary"] = profile.get("binary")
-                profile["loader_checksec"] = profile.get("checksec", {})
-                profile["binary"] = target_elf_info.get("path") or resolved_target
-                if target_elf_info.get("checksec"):
-                    profile["checksec"] = target_elf_info["checksec"]
-                if target_elf_info.get("entry_point"):
-                    profile["entry_point"] = target_elf_info["entry_point"]
-            elif not profile.get("checksec") and target_elf_info.get("checksec"):
-                profile["checksec"] = target_elf_info["checksec"]
-            profile["target_elf"] = target_elf_info
-
-        warnings: list[str] = []
-        if requested_custom_libc and not launched_via_loader:
-            requested_src = libc_path or library_path
-            warnings.append(
-                f"Custom libc/library_path ({requested_src!r}) was NOT applied because no compatible "
-                "ld-linux loader was found; the target will run with the host system libc instead. "
-                "Pass `ld_path` explicitly or place a matching loader alongside libc.so.6."
-            )
-            if glibc_compat is not None:
-                glibc_compat = dict(glibc_compat)
-                glibc_compat["applied"] = False
-                glibc_compat["warnings"] = list(glibc_compat.get("warnings") or []) + [warnings[-1]]
-        elif requested_custom_libc and glibc_compat is not None:
-            glibc_compat = dict(glibc_compat)
-            glibc_compat["applied"] = True
-
-        out: dict[str, Any] = {
-            "ok": True,
-            "session_id": session.session_id,
-            "gdbinit_mode": gdbinit_mode,
-            "pwndbg_loaded": session.pwndbg_loaded,
-            "pwndbg_version": session.pwndbg_version,
-            "launched_via_loader": launched_via_loader,
-            "target_binary": resolved_target,
-            "inferior_tty": session.io.slave_path,
-            "inferior_pid": init_res.get("inferior_pid"),
-            "follow_fork_mode": init_res.get("follow_fork_mode", effective_follow_fork),
-            "profile": profile,
-        }
-        if init_res.get("detach_on_fork") is not None:
-            out["detach_on_fork"] = init_res["detach_on_fork"]
-        if libc_override_applied is not None:
-            out["libc_override_applied"] = libc_override_applied
-        if resolved_libc_file:
-            out["libc_path"] = resolved_libc_file
-        if libc_build_id:
-            out["libc_build_id"] = libc_build_id
-        if eff_ld_path:
-            out["ld_path"] = eff_ld_path
-        if ld_build_id:
-            out["ld_build_id"] = ld_build_id
-        if loader_match_info is not None:
-            out["auto_matched_loader"] = loader_match_info
-        if auto_matched_debuginfo is not None:
-            out["auto_matched_debuginfo"] = auto_matched_debuginfo
-        if glibc_compat is not None:
-            out["glibc_compatibility"] = glibc_compat
-        if warnings:
-            out["warnings"] = warnings
-
-        # Optional auto_run on launch so caller gets a live inferior_pid & initial prompt in 1 call
-        if isinstance(auto_run, str):
-            low_ar = auto_run.strip().lower()
-            if low_ar in ("false", "0", "no", "none", "off", ""):
-                auto_run = False
-            elif low_ar in ("true", "1", "yes"):
-                auto_run = "until_stdin"
-            else:
-                auto_run = low_ar
-        if auto_run and mode == "launch":
-            run_mode = "until_stdin" if auto_run is True else str(auto_run)
-            if run_mode not in ("until_stdin", "run", "start", "starti"):
-                with self._lock:
-                    self._sessions.pop(session.session_id, None)
-                session.close()
-                raise ValueError(
-                    f"Unsupported auto_run: {auto_run!r} (expected bool or 'until_stdin'|'run'|'start'|'starti')"
+            added_breakpoints = []
+            early_breakpoints, deferred_breakpoints = breakpoints, []
+            if run_mode is not None and breakpoints:
+                early_breakpoints, deferred_breakpoints = _split_startup_breakpoints(
+                    breakpoints, executable_loaded=not launched_via_loader
                 )
-            run_params: dict[str, Any] = {
-                "action": "run" if run_mode == "until_stdin" else run_mode,
-                "until_stdin": run_mode == "until_stdin",
-                "profile": "minimal",
+            if early_breakpoints is not None and (early_breakpoints or not deferred_breakpoints):
+                bp_res = session.call(
+                    protocol.METHOD_BREAKPOINTS,
+                    {"action": "add", "specs": early_breakpoints},
+                    apply_budget=False,
+                )
+                if not bp_res.get("ok", True):
+                    return bp_res
+                added_breakpoints.extend(bp_res.get("added", []))
+
+            profile = dict(init_res.get("profile") or {})
+            if target_elf_info and not target_elf_info.get("error"):
+                if launched_via_loader:
+                    profile["loader_binary"] = profile.get("binary")
+                    profile["loader_checksec"] = profile.get("checksec", {})
+                    profile["binary"] = target_elf_info.get("path") or resolved_target
+                    if target_elf_info.get("checksec"):
+                        profile["checksec"] = target_elf_info["checksec"]
+                    if target_elf_info.get("entry_point"):
+                        profile["entry_point"] = target_elf_info["entry_point"]
+                elif not profile.get("checksec") and target_elf_info.get("checksec"):
+                    profile["checksec"] = target_elf_info["checksec"]
+                profile["target_elf"] = target_elf_info
+
+            warnings: list[str] = []
+            if requested_custom_libc and not launched_via_loader:
+                requested_src = libc_path or library_path
+                warnings.append(
+                    f"Custom libc/library_path ({requested_src!r}) was NOT applied because no compatible "
+                    "ld-linux loader was found; the target will run with the host system libc instead. "
+                    "Pass `ld_path` explicitly or place a matching loader alongside libc.so.6."
+                )
+                if glibc_compat is not None:
+                    glibc_compat = dict(glibc_compat)
+                    glibc_compat["applied"] = False
+                    glibc_compat["warnings"] = list(glibc_compat.get("warnings") or []) + [warnings[-1]]
+            elif requested_custom_libc and glibc_compat is not None:
+                glibc_compat = dict(glibc_compat)
+                glibc_compat["applied"] = True
+
+            out: dict[str, Any] = {
+                "ok": True,
+                "session_id": session.session_id,
+                "gdbinit_mode": gdbinit_mode,
+                "pwndbg_loaded": session.pwndbg_loaded,
+                "pwndbg_version": session.pwndbg_version,
+                "launched_via_loader": launched_via_loader,
+                "target_binary": resolved_target,
+                "inferior_tty": session.io.slave_path,
+                "inferior_pid": init_res.get("inferior_pid"),
+                "follow_fork_mode": init_res.get("follow_fork_mode", effective_follow_fork),
+                "profile": profile,
             }
-            try:
+            for field in ("bases", "pc", "location", "inferior_state"):
+                if field in init_res:
+                    out[field] = init_res[field]
+            if driver is not None:
+                out.update(
+                    driver_pid=driver.pid,
+                    driver_alive=driver.is_alive(),
+                    driver_stdout_preview=driver.output_preview()["stdout_text_preview"],
+                )
+            if init_res.get("detach_on_fork") is not None:
+                out["detach_on_fork"] = init_res["detach_on_fork"]
+            if libc_override_applied is not None:
+                out["libc_override_applied"] = libc_override_applied
+            if resolved_libc_file:
+                out["libc_path"] = resolved_libc_file
+            if libc_build_id:
+                out["libc_build_id"] = libc_build_id
+            if eff_ld_path:
+                out["ld_path"] = eff_ld_path
+            if ld_build_id:
+                out["ld_build_id"] = ld_build_id
+            if loader_match_info is not None:
+                out["auto_matched_loader"] = loader_match_info
+            if auto_matched_debuginfo is not None:
+                out["auto_matched_debuginfo"] = auto_matched_debuginfo
+            if glibc_compat is not None:
+                out["glibc_compatibility"] = glibc_compat
+            if warnings:
+                out["warnings"] = warnings
+
+            # Optional auto_run on launch so caller gets a live inferior_pid & initial prompt in 1 call
+            if run_mode is not None:
+                run_params: dict[str, Any] = {
+                    "action": "run" if run_mode == "until_stdin" else run_mode,
+                    "until_stdin": run_mode == "until_stdin",
+                    "profile": "minimal",
+                }
                 initial_run = session.call(
                     protocol.METHOD_RUN,
                     run_params,
                     timeout_ms=max(500, int(auto_run_timeout_ms)),
                     interrupt_on_timeout=True,
                 )
-            except Exception:
-                with self._lock:
-                    self._sessions.pop(session.session_id, None)
+                if initial_run.get("ok") is False:
+                    out["ok"] = False
+                    if "error" in initial_run:
+                        out["error"] = initial_run["error"]
+                if initial_run.get("inferior_pid"):
+                    out["inferior_pid"] = initial_run["inferior_pid"]
+                for field in (
+                    "alive",
+                    "stop_reason",
+                    "pc",
+                    "location",
+                    "inferior_state",
+                    "paused_reason",
+                    "needs_continue",
+                    "waiting",
+                    "waiting_mechanism",
+                    "timed_out",
+                    "stdout_b64",
+                    "stdout_hex",
+                    "stdout_offset",
+                    "stdout_len",
+                    "stdout_truncated",
+                    "stdout_text_preview",
+                ):
+                    if field in initial_run:
+                        out[field] = initial_run[field]
+                if initial_run.get("warnings"):
+                    out["warnings"] = list(out.get("warnings") or []) + list(initial_run["warnings"])
+                if deferred_breakpoints and initial_run.get("ok", True):
+                    bp_res = session.call(
+                        protocol.METHOD_BREAKPOINTS,
+                        {"action": "add", "specs": deferred_breakpoints},
+                        apply_budget=False,
+                    )
+                    if not bp_res.get("ok", True):
+                        return bp_res
+                    added_breakpoints.extend(bp_res.get("added", []))
+            if breakpoints is not None:
+                out["breakpoints"] = added_breakpoints
+            with self._lock:
+                self._sessions[session.session_id] = session
+                registered = True
+            return out
+        finally:
+            if not registered:
                 session.close()
-                raise
-            if initial_run.get("ok") is False:
-                out["ok"] = False
-                if "error" in initial_run:
-                    out["error"] = initial_run["error"]
-            if initial_run.get("inferior_pid"):
-                out["inferior_pid"] = initial_run["inferior_pid"]
-            for field in (
-                "alive",
-                "stop_reason",
-                "pc",
-                "location",
-                "inferior_state",
-                "paused_reason",
-                "needs_continue",
-                "waiting",
-                "waiting_mechanism",
-                "timed_out",
-                "stdout_b64",
-                "stdout_hex",
-                "stdout_offset",
-                "stdout_len",
-                "stdout_truncated",
-                "stdout_text_preview",
-            ):
-                if field in initial_run:
-                    out[field] = initial_run[field]
-            if initial_run.get("warnings"):
-                out["warnings"] = list(out.get("warnings") or []) + list(initial_run["warnings"])
-        return out
 
     @staticmethod
     def _validate_expect_patterns(
@@ -842,8 +949,10 @@ class SessionManager:
         profile: str = "standard",
         timeout_ms: int = 10000,
         until_stdin: bool | None = None,
+        release_driver: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Restart the inferior cleanly, or self-heal by recycling GDB if the session desynced."""
+        release_spec = validate_release_driver(release_driver) if release_driver is not None else None
         effective_until_stdin = (
             True
             if start_action == "until_stdin"
@@ -863,6 +972,7 @@ class SessionManager:
                     },
                     timeout_ms=timeout_ms,
                     interrupt_on_timeout=(start_action != "none"),
+                    release_driver=release_spec,
                 )
                 if res.get("ok", True):
                     res["recovered_gdb"] = False
@@ -901,6 +1011,7 @@ class SessionManager:
             run_params,
             timeout_ms=timeout_ms,
             interrupt_on_timeout=True,
+            release_driver=release_spec,
         )
         run_res["restarted"] = True
         run_res["recovered_gdb"] = True
@@ -1069,6 +1180,18 @@ class SessionManager:
                 until_output_regex=step.get("until_output_regex"),
                 until_output_b64=step.get("until_output_b64"),
                 until_idle_ms=int(step["until_idle_ms"]) if step.get("until_idle_ms") is not None else None,
+                release_driver=step.get("release_driver"),
+            )
+        if op == "release_driver":
+            spec = step.get("release_driver")
+            if not isinstance(spec, dict):
+                spec = {key: value for key, value in step.items() if key not in ("op", "extract")}
+            return fire_driver_release(spec, driver=session.driver)
+        if op == "driver_send":
+            payload, encoding = self._resolve_send_payload(step, scenario_vars)
+            return fire_driver_release(
+                {"stdin": payload, "encoding": encoding, "append_newline": step.get("append_newline", False)},
+                driver=session.driver,
             )
         if op == "restart":
             state["pending_pty_input"] = False
@@ -1078,6 +1201,7 @@ class SessionManager:
                 clear_breakpoints=bool(step.get("clear_breakpoints", False)),
                 profile=str(step.get("profile") or "minimal"),
                 timeout_ms=int(step.get("timeout_ms") or 10000),
+                release_driver=step.get("release_driver"),
             )
         if op == "breakpoint":
             specs = step.get("specs")
@@ -1220,6 +1344,7 @@ class SessionManager:
                         until_output=step.get("contains"),
                         until_output_regex=step.get("regex"),
                         until_idle_ms=int(step["until_idle_ms"]) if step.get("until_idle_ms") is not None else 150,
+                        release_driver=step.get("release_driver"),
                     )
                     raw = base64.b64decode(cont["stdout_b64"]) if cont.get("stdout_b64") else b""
                     source = "auto_continue"
@@ -1390,6 +1515,7 @@ class SessionManager:
                 },
                 timeout_ms=int(step.get("timeout_ms") or 10000),
                 interrupt_on_timeout=True,
+                release_driver=step.get("release_driver"),
             )
         if op == "eval_batch":
             return session.call(

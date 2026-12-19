@@ -19,7 +19,13 @@ import gdb
 from agentic_pwndbg import protocol
 from agentic_pwndbg.bridge import gdb_fallback as fb
 from agentic_pwndbg.bridge import pwndbg_adapter as pwn
-from agentic_pwndbg.bridge.addr import format_offset, resolve_address
+from agentic_pwndbg.bridge.addr import (
+    expand_symbolic_tokens,
+    format_offset,
+    parse_module_symbol,
+    parse_symbolic_base,
+    resolve_address,
+)
 from agentic_pwndbg.bridge.delta import RegisterDeltaTracker
 
 
@@ -456,10 +462,22 @@ class BridgeDispatcher:
             arg_str = " ".join(shlex.quote(str(a)) for a in args)
             gdb.execute(f"set args {arg_str}", to_string=True)
 
+        attach_info: dict[str, Any] = {}
         if mode == "attach":
             if pid is None:
                 raise ValueError("'pid' is required for mode='attach'")
             gdb.execute(f"attach {int(pid)}", to_string=True)
+            mappings = pwn.get_vmmap()
+            self._maybe_load_target_symbols(mappings)
+            self._maybe_load_libc_debuginfo(mappings)
+            bases = self._get_bases(mappings)
+            pc = fb.get_pc()
+            attach_info = {
+                "bases": {key: hex(value) for key, value in bases.items()},
+                "pc": hex(pc) if pc is not None else None,
+                "location": format_offset(pc, bases, mappings) if pc is not None else None,
+                "inferior_state": "paused",
+            }
         elif mode == "core":
             if not core:
                 raise ValueError("'core' path is required for mode='core'")
@@ -506,14 +524,13 @@ class BridgeDispatcher:
             "inferior_pid": fb.get_inferior_pid(),
             "follow_fork_mode": effective_follow_fork,
             "detach_on_fork": effective_detach_on_fork,
+            **attach_info,
         }
 
     def _maybe_load_target_symbols(self, mappings: list[dict[str, Any]]) -> None:
         """When launched via a dynamic loader, auto-load symbols for `target_binary` once mapped."""
         target = self.state.target_binary
         if not target or target in self.state.symbol_files_loaded:
-            return
-        if not os.path.isfile(target):
             return
         progspace = gdb.current_progspace()
         loaded_file = os.path.realpath(progspace.filename) if progspace and progspace.filename else ""
@@ -524,12 +541,12 @@ class BridgeDispatcher:
         base_addr: int | None = None
         for m in mappings:
             obj = m.get("objfile") or ""
-            if not obj:
+            if not obj or pwn.is_deleted_mapping(obj):
                 continue
             if os.path.realpath(obj) == target or os.path.basename(obj) == target_name:
                 base_addr = int(m["base"])
                 break
-        if base_addr is None:
+        if base_addr is None or not os.path.isfile(target):
             return
         try:
             gdb_target = target.replace("\\", "\\\\").replace(" ", "\\ ")
@@ -543,33 +560,37 @@ class BridgeDispatcher:
     def _maybe_load_libc_debuginfo(self, mappings: list[dict[str, Any]]) -> None:
         """Auto-load matched `.debug` symbols for the loaded libc once mapped and Build-ID verified."""
         dbg = self.state.libc_debuginfo_path
-        if not dbg or not os.path.isfile(dbg):
+        if not dbg or not self._has_local_module_files():
             return
         libc_base: int | None = None
-        libc_obj: str | None = None
+        libc_obj = ""
         for m in mappings:
             obj = m.get("objfile") or ""
-            base_name = os.path.basename(obj).lower()
-            if base_name.startswith("libc.so") or base_name.startswith("libc-"):
+            if pwn.is_libc_path(obj):
                 libc_base = int(m["base"])
                 libc_obj = obj
                 break
-        if libc_base is None or self.state.libc_debuginfo_loaded_base == libc_base:
+        if (
+            libc_base is None
+            or self.state.libc_debuginfo_loaded_base == libc_base
+            or pwn.is_deleted_mapping(libc_obj)
+        ):
             return
-        # Always verify Build-ID against the actually mapped libc before attaching `.debug` symbols
-        if self.state.libc_debuginfo_build_id and libc_obj:
-            try:
-                from agentic_pwndbg.elf_reader import extract_build_id
-
-                clean_obj = libc_obj[:-10] if libc_obj.endswith(" (deleted)") else libc_obj
-                mapped_bid = extract_build_id(clean_obj)
-                if mapped_bid != self.state.libc_debuginfo_build_id:
-                    return
-            except Exception:
-                return
+        # Verify the configured debug image against the actually mapped libc.
+        elf = pwn.get_local_elf(libc_obj, local=True)
+        debug = pwn.get_local_elf(dbg, local=True)
+        if debug is None:
+            return
+        mapped_id = elf.build_id if elf is not None else None
+        if self.state.libc_debuginfo_build_id and mapped_id != self.state.libc_debuginfo_build_id:
+            return
+        if mapped_id and debug.build_id != mapped_id:
+            return
+        libc_maps = [m for m in mappings if m.get("objfile") == libc_obj]
+        bias = pwn.module_load_bias(elf, libc_maps)
         try:
             gdb_dbg = dbg.replace("\\", "\\\\").replace(" ", "\\ ")
-            gdb.execute(f"add-symbol-file {gdb_dbg} -o {hex(libc_base)}", to_string=True)
+            gdb.execute(f"add-symbol-file {gdb_dbg} -o {hex(bias)}", to_string=True)
             self.state.libc_debuginfo_loaded_base = libc_base
             self.state.symbol_files_loaded.add(dbg)
         except Exception:
@@ -577,6 +598,147 @@ class BridgeDispatcher:
 
     def _get_bases(self, mappings: list[dict[str, Any]] | None = None) -> dict[str, int]:
         return pwn.get_bases(mappings, target_binary=self.state.target_binary)
+
+    def _has_local_module_files(self) -> bool:
+        return self.state.session_mode not in ("remote", "rr_replay") and (
+            self.state.session_mode == "core" or fb.is_local_native_target()
+        )
+
+    def _module_path(
+        self, module_key: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    ) -> str | None:
+        paths = dict.fromkeys(
+            m["objfile"] for m in mappings if m.get("objfile") and not m["objfile"].startswith("[")
+        )
+        key = module_key.lower()
+        if key == "libc":
+            return next((path for path in paths if pwn.is_libc_path(path)), None)
+        if key in ("ld", "loader"):
+            return next((path for path in paths if pwn.is_loader_path(path)), None)
+        if key in ("pie", "exe", "binary"):
+            target = self.state.target_binary
+            if target:
+                for path in paths:
+                    if path.removesuffix(" (deleted)") == target:
+                        return path
+                if self._has_local_module_files():
+                    for path in paths:
+                        if os.path.realpath(path.removesuffix(" (deleted)")) == target:
+                            return path
+            for m in mappings:
+                if m.get("objfile") in paths and m.get("base", m["start"]) == bases.get("pie"):
+                    return m["objfile"]
+            if target:
+                return next(
+                    (path for path in paths if os.path.basename(path.removesuffix(" (deleted)")) == os.path.basename(target)),
+                    None,
+                )
+            return None
+
+        candidates = [(path, os.path.basename(path.removesuffix(" (deleted)")).lower()) for path in paths]
+        match = min(
+            ((path, name) for path, name in candidates if key in name),
+            key=lambda item: (item[1] != key, not item[1].startswith(key)),
+            default=None,
+        )
+        return match[0] if match is not None else None
+
+    def _resolve_module_symbol(
+        self, module_key: str, symbol_name: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    ) -> int | None:
+        path = self._module_path(module_key, mappings, bases)
+        if path is None:
+            return None
+        mod_mappings = [m for m in mappings if m.get("objfile") == path]
+        local = self._has_local_module_files()
+        elf = pwn.get_local_elf(path, local=local)
+        bias = pwn.module_load_bias(elf, mod_mappings)
+        start, end = pwn.module_address_range(mod_mappings, mappings, elf, bias)
+        if pwn.is_deleted_mapping(path):
+            return pwn.module_gdb_symbol(symbol_name, start, end)
+
+        libc = pwn.is_libc_path(path)
+        try:
+            if (match := pwn.module_elf_symbol(symbol_name, elf, bias, start, end, module_key=module_key)) is not None:
+                return match[0]
+            if libc:
+                debug = pwn.get_libc_debuginfo(
+                    path,
+                    elf,
+                    local=local,
+                    debug_path=self.state.libc_debuginfo_path,
+                    build_id=self.state.libc_debuginfo_build_id,
+                )
+                if (match := pwn.module_elf_symbol(
+                    symbol_name, debug, bias, start, end, module_key=module_key,
+                )) is not None:
+                    return match[0]
+        except pwn.ThreadLocalSymbolError:
+            addr = pwn.module_tls_symbol(symbol_name, path)
+            if addr is not None:
+                return addr
+            raise
+
+        if libc and symbol_name == "main_arena":
+            discovered = self.state.discovered_main_arena
+            if (
+                discovered is not None
+                and discovered[0] == bases.get("libc", start)
+                and start <= discovered[1] < end
+            ):
+                return discovered[1]
+            configured = self.state.main_arena_addr_expr
+            if configured is not None:
+                try:
+                    # The configured expression cannot use main_arena to resolve itself.
+                    addr = resolve_address(
+                        configured,
+                        bases,
+                        _gdb_eval_int,
+                        symbol_resolver=lambda module, name: (
+                            self._resolve_module_symbol(module, name, mappings, bases)
+                            if name != "main_arena" else None
+                        ),
+                    )
+                    if start <= addr < end:
+                        return addr
+                except (gdb.error, TypeError, ValueError):
+                    pass
+        return pwn.module_gdb_symbol(symbol_name, start, end)
+
+    def _resolve_addr(
+        self,
+        expr: str | int,
+        mappings: list[dict[str, Any]] | None = None,
+        bases: dict[str, int] | None = None,
+    ) -> int:
+        mappings = pwn.get_vmmap() if mappings is None else mappings
+        bases = self._get_bases(mappings) if bases is None else bases
+        return resolve_address(
+            expr,
+            bases,
+            _gdb_eval_int,
+            symbol_resolver=lambda module, name: self._resolve_module_symbol(module, name, mappings, bases),
+        )
+
+    def _expand_addr_expr(
+        self, expr: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    ) -> str:
+        return expand_symbolic_tokens(
+            expr,
+            bases,
+            lambda module, name: self._resolve_module_symbol(module, name, mappings, bases),
+        )
+
+    @staticmethod
+    def _nearest_symbol(addr: int) -> str | None:
+        try:
+            output = fb.strip_ansi(gdb.execute(f"info symbol {hex(addr)}", to_string=True)).strip()
+        except gdb.error:
+            return None
+        if "\n" not in output and " in section " in output:
+            return output.split(" in section ", 1)[0] or None
+        return None
 
     def _build_snapshot(
         self,
@@ -990,41 +1152,87 @@ class BridgeDispatcher:
             return _finish()
         return AsyncWaitToken(_finish)
 
-    def _format_location_for_gdb(self, location: str | int) -> str:
-        if isinstance(location, int):
-            return f"*{hex(location)}"
+    def _format_location_for_gdb(
+        self,
+        location: str | int,
+        mappings: list[dict[str, Any]] | None = None,
+        bases: dict[str, int] | None = None,
+        *,
+        watch: bool = False,
+    ) -> str:
         text = str(location).strip()
-        # Check if symbolic base (`pie+0x...`, `libc+0x...`, etc.) or hex literal
         try:
-            int(text, 0)
-            return f"*{text}"
+            addr = location if isinstance(location, int) else int(text, 0)
         except ValueError:
+            module_symbol = parse_module_symbol(text)
+            if (
+                module_symbol is not None
+                and module_symbol[0] == "pie"
+                and not watch
+                and self.state.session_mode == "launch"
+                and not fb.is_process_alive()
+            ):
+                _, symbol, offset = module_symbol
+                if offset == 0:
+                    return symbol
+                sign = "+" if offset > 0 else "-"
+                return f"*((char *)&'{symbol}' {sign} {hex(abs(offset))})"
+            if parse_symbolic_base(text) or module_symbol is not None:
+                addr = self._resolve_addr(text, mappings, bases)
+            elif watch:
+                return str(location)
+            else:
+                # Keep GDB linespecs, including pending symbols and file:line locations.
+                expr = text.removeprefix("*").strip()
+                mappings = pwn.get_vmmap() if mappings is None else mappings
+                bases = self._get_bases(mappings) if bases is None else bases
+                expanded = self._expand_addr_expr(expr, mappings, bases)
+                if expanded == expr:
+                    return text
+                addr = self._resolve_addr(expanded, mappings, bases)
+        if watch:
+            word_type = "unsigned int" if fb.get_arch_info()["ptrsize"] == 4 else "unsigned long"
+            return f"*({word_type}*){hex(addr)}"
+        return f"*{hex(addr)}"
+
+    @staticmethod
+    def _breakpoint_address(bp: gdb.Breakpoint) -> int | None:
+        address = re.fullmatch(r"\*(0x[0-9a-fA-F]+)", bp.location or "")
+        if address:
+            return int(address[1], 16)
+        try:
+            locations = bp.locations
+            if len(locations) == 1 and locations[0].address is not None:
+                return int(locations[0].address)
+        except (AttributeError, RuntimeError, gdb.error):
             pass
-        mappings = pwn.get_vmmap()
-        bases = self._get_bases(mappings)
-        from agentic_pwndbg.bridge.addr import parse_symbolic_base
+        return None
 
-        parsed = parse_symbolic_base(text)
-        if parsed is not None:
-            addr = resolve_address(text, bases, _gdb_eval_int)
-            return f"*{hex(addr)}"
-        return text
-
-    def _list_breakpoints(self) -> list[dict[str, Any]]:
+    def _list_breakpoints(
+        self,
+        mappings: list[dict[str, Any]] | None = None,
+        bases: dict[str, int] | None = None,
+    ) -> list[dict[str, Any]]:
         bps = gdb.breakpoints() or ()
+        if not bps:
+            return []
+        mappings = pwn.get_vmmap() if mappings is None else mappings
+        bases = self._get_bases(mappings) if bases is None else bases
         items: list[dict[str, Any]] = []
         for bp in bps:
-            items.append(
-                {
-                    "id": bp.number,
-                    "type": bp.type,
-                    "enabled": bool(bp.enabled),
-                    "location": bp.location or bp.expression,
-                    "condition": bp.condition,
-                    "hit_count": bp.hit_count,
-                    "temporary": bool(bp.temporary),
-                }
-            )
+            item = {
+                "id": bp.number,
+                "type": bp.type,
+                "enabled": bool(bp.enabled),
+                "location": bp.location or bp.expression,
+                "condition": bp.condition,
+                "hit_count": bp.hit_count,
+                "temporary": bool(bp.temporary),
+            }
+            addr = self._breakpoint_address(bp)
+            if addr is not None:
+                item["symbolic"] = format_offset(addr, bases, mappings)
+            items.append(item)
         return items
 
     def handle_breakpoints(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -1035,16 +1243,18 @@ class BridgeDispatcher:
         if action == "add":
             specs = params.get("specs") or []
             added: list[dict[str, Any]] = []
+            mappings = pwn.get_vmmap()
+            bases = self._get_bases(mappings)
             for spec in specs:
                 kind = str(spec.get("kind") or "breakpoint")
                 loc = spec.get("location")
                 condition = spec.get("condition")
                 temporary = bool(spec.get("temporary", False))
-                if not loc:
+                if loc is None or loc == "":
                     raise ValueError("Breakpoint spec missing 'location'")
 
                 if kind == "breakpoint":
-                    gdb_loc = self._format_location_for_gdb(loc)
+                    gdb_loc = self._format_location_for_gdb(loc, mappings, bases)
                     bp = gdb.Breakpoint(gdb_loc, type=gdb.BP_BREAKPOINT, temporary=temporary)
                 elif kind in ("watch", "rwatch", "awatch"):
                     wp_map = {
@@ -1052,7 +1262,8 @@ class BridgeDispatcher:
                         "rwatch": gdb.WP_READ,
                         "awatch": gdb.WP_ACCESS,
                     }
-                    bp = gdb.Breakpoint(str(loc), type=gdb.BP_WATCHPOINT, wp_class=wp_map[kind])
+                    gdb_loc = self._format_location_for_gdb(loc, mappings, bases, watch=True)
+                    bp = gdb.Breakpoint(gdb_loc, type=gdb.BP_WATCHPOINT, wp_class=wp_map[kind])
                 elif kind == "catch":
                     before_nums = {b.number for b in (gdb.breakpoints() or ())}
                     catch_cmd = "tcatch" if temporary else "catch"
@@ -1077,16 +1288,18 @@ class BridgeDispatcher:
 
                 if condition:
                     bp.condition = str(condition)
-                added.append(
-                    {
-                        "id": bp.number,
-                        "enabled": bool(bp.enabled),
-                        "location": bp.location or bp.expression,
-                        "condition": bp.condition,
-                        "temporary": bool(bp.temporary),
-                    }
-                )
-            return {"added": added, "breakpoints": self._list_breakpoints()}
+                item = {
+                    "id": bp.number,
+                    "enabled": bool(bp.enabled),
+                    "location": bp.location or bp.expression,
+                    "condition": bp.condition,
+                    "temporary": bool(bp.temporary),
+                }
+                if kind == "breakpoint" and (addr := self._breakpoint_address(bp)) is not None:
+                    item["resolved_addr"] = hex(addr)
+                    item["symbolic"] = format_offset(addr, bases, mappings)
+                added.append(item)
+            return {"added": added, "breakpoints": self._list_breakpoints(mappings, bases)}
 
         if action == "remove":
             ids = params.get("ids") or []
@@ -1169,8 +1382,10 @@ class BridgeDispatcher:
             }
 
         try:
+            mappings = pwn.get_vmmap()
+            bases = self._get_bases(mappings)
             for loc in locations:
-                gdb_loc = self._format_location_for_gdb(loc)
+                gdb_loc = self._format_location_for_gdb(loc, mappings, bases)
                 created_bps.append(_TraceBp(gdb_loc, str(loc)))
 
             self.state.exited = False
@@ -1757,13 +1972,17 @@ class BridgeDispatcher:
             if addr is None:
                 raise ValueError("No active process to derive default address")
         else:
-            addr = resolve_address(addr_expr, bases, _gdb_eval_int)
+            addr = self._resolve_addr(addr_expr, mappings, bases)
+
+        address_info = {"address": hex(addr), "symbolic": format_offset(addr, bases, mappings)}
+        if (nearest := self._nearest_symbol(addr)) is not None:
+            address_info["nearest_symbol"] = nearest
 
         if mode == "telescope":
             count = max(1, min(int(params.get("count") or 8), 64))
             return {
                 "mode": "telescope",
-                "address": hex(addr),
+                **address_info,
                 "rows": pwn.telescope(addr, count=count),
             }
         if mode == "hexdump":
@@ -1780,7 +1999,7 @@ class BridgeDispatcher:
                         "ascii": ascii_s,
                     }
                 )
-            return {"mode": "hexdump", "address": hex(addr), "size": len(raw), "lines": lines}
+            return {"mode": "hexdump", **address_info, "size": len(raw), "lines": lines}
         if mode == "raw":
             size = max(1, min(int(params.get("size") or 64), 4096))
             raw = fb.read_memory(addr, size)
@@ -1793,7 +2012,7 @@ class BridgeDispatcher:
             ]
             return {
                 "mode": "raw",
-                "address": hex(addr),
+                **address_info,
                 "size": len(raw),
                 "word_size": word_size,
                 "endian": endian,
@@ -1805,7 +2024,7 @@ class BridgeDispatcher:
             count = max(1, min(int(params.get("count") or 12), 100))
             return {
                 "mode": "disasm",
-                "address": hex(addr),
+                **address_info,
                 "instructions": pwn.get_disasm(address=addr, after=count),
             }
         raise ValueError(f"Unsupported inspect_memory mode: {mode!r}")
@@ -1859,7 +2078,7 @@ class BridgeDispatcher:
             results: list[dict[str, Any]] = []
             for expr in addresses:
                 try:
-                    addr = resolve_address(expr, bases, _gdb_eval_int)
+                    addr = self._resolve_addr(expr, mappings, bases)
                     match = None
                     for m in mappings:
                         if m["start"] <= addr < m["end"]:
@@ -1886,7 +2105,15 @@ class BridgeDispatcher:
             return {"view": "got_plt", **pwn.get_got_plt(limit=limit, name_filter=params.get("filter"))}
 
         if view == "libc":
-            return {"view": "libc", **pwn.get_libc_info()}
+            return {
+                "view": "libc",
+                **pwn.get_libc_info(
+                    mappings,
+                    debug_path=self.state.libc_debuginfo_path,
+                    build_id=self.state.libc_debuginfo_build_id,
+                    local=self._has_local_module_files(),
+                ),
+            }
 
         raise ValueError(f"Unsupported inspect_layout view: {view!r}")
 
@@ -1900,20 +2127,20 @@ class BridgeDispatcher:
         addr_expr = params.get("address")
         addr: int | None = None
         if addr_expr is not None:
-            addr = resolve_address(addr_expr, bases, _gdb_eval_int)
+            addr = self._resolve_addr(addr_expr, mappings, bases)
 
         libc_base = bases.get("libc")
         main_arena_expr = params.get("main_arena_addr")
         main_arena_addr: int | None = None
         if main_arena_expr is not None:
-            main_arena_addr = resolve_address(main_arena_expr, bases, _gdb_eval_int)
+            main_arena_addr = self._resolve_addr(main_arena_expr, mappings, bases)
             # Persist caller-supplied main_arena_addr for subsequent inspect_heap calls
             self.state.main_arena_addr_expr = str(main_arena_expr)
             if libc_base is not None:
                 self.state.discovered_main_arena = (libc_base, main_arena_addr)
         elif self.state.main_arena_addr_expr is not None:
             try:
-                main_arena_addr = resolve_address(self.state.main_arena_addr_expr, bases, _gdb_eval_int)
+                main_arena_addr = self._resolve_addr(self.state.main_arena_addr_expr, mappings, bases)
             except Exception:
                 main_arena_addr = None
         elif (
@@ -1924,12 +2151,12 @@ class BridgeDispatcher:
             main_arena_addr = self.state.discovered_main_arena[1]
 
         heap_start_val = (
-            resolve_address(params["heap_start"], bases, _gdb_eval_int)
+            self._resolve_addr(params["heap_start"], mappings, bases)
             if params.get("heap_start") is not None
             else None
         )
         heap_end_val = (
-            resolve_address(params["heap_end"], bases, _gdb_eval_int)
+            self._resolve_addr(params["heap_end"], mappings, bases)
             if params.get("heap_end") is not None
             else None
         )
@@ -2007,7 +2234,9 @@ class BridgeDispatcher:
         self.state.heap_snapshots[snap_id] = snap
         return snap_id
 
-    def _eval_helper_expr(self, expr: str, bases: dict[str, int]) -> dict[str, Any] | None:
+    def _eval_helper_expr(
+        self, expr: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    ) -> dict[str, Any] | None:
         """Evaluate composable Python/memory expressions containing u64/u32/i64/ptr_at/cstr/bytes_at/sym.
 
         Supports arbitrary nesting and arithmetic such as:
@@ -2032,12 +2261,14 @@ class BridgeDispatcher:
             if isinstance(val, str):
                 s = val.strip()
                 try:
-                    return resolve_address(s, bases, _gdb_eval_int)
-                except Exception:
+                    return self._resolve_addr(s, mappings, bases)
+                except (gdb.error, TypeError):
                     return _gdb_eval_int(f"&{s}")
             raise TypeError(f"Expected integer address or symbol name, got {type(val).__name__}")
 
         def sym(name: str) -> int:
+            if parse_module_symbol(name):
+                return self._resolve_addr(name, mappings, bases)
             return _gdb_eval_int(f"&{name}")
 
         def u64(addr: Any) -> int:
@@ -2089,7 +2320,7 @@ class BridgeDispatcher:
                 return self._addr - int(other)
 
         # Rewrite GDB-style syntax (`$rax`, `&sym`, `*(void**)&sym`) into valid Python expressions
-        py_expr = expr.strip()
+        py_expr = self._expand_addr_expr(expr, mappings, bases)
         # Handle simple `*(type*)&sym` or `*(type*)addr` -> `u64(&sym)` / `u64(addr)`
         py_expr = re.sub(r"\*\s*\([^)]*\*+\s*\)\s*(&?[A-Za-z0-9_$]+)", r"u64(\1)", py_expr)
         # Replace `$reg` tokens with register integer values
@@ -2122,10 +2353,6 @@ class BridgeDispatcher:
             "bytes_at": bytes_at,
             "sym": sym,
         }
-        for bkey in ("pie", "target_pie", "libc", "ld", "loader", "heap", "stack"):
-            if bkey in bases:
-                builtin_ns[bkey] = bases[bkey]
-
         class _DynamicSymNamespace(dict):
             def __missing__(self, key: str) -> Any:
                 # Try resolving as a GDB variable or symbol
@@ -2144,6 +2371,8 @@ class BridgeDispatcher:
                     addr = _gdb_eval_int(f"&{key}")
                     return _SymArrayProxy(key, addr)
                 except Exception as exc:
+                    if key in ("pie", "target_pie", "libc", "ld", "loader", "heap", "stack") and key in bases:
+                        return bases[key]
                     raise NameError(f"Unknown symbol or variable: {key!r}") from exc
 
         ns = _DynamicSymNamespace(builtin_ns)
@@ -2204,7 +2433,7 @@ class BridgeDispatcher:
             target_frame.select()
 
         cli_cmd_re = re.compile(
-            r"^\s*(x/\S*|p/\S*|info\s+|telescope\b|hexdump\b|vmmap\b|heap\b|bins\b|disass\w*\b|bt\b|context\b)",
+            r"^\s*(x/\S*|p/\S*|info\s+|telescope\b|hexdump\b|vmmap\b|heap(?:$|\s+(?=[\w$]))|bins\b|disass\w*\b|bt\b|context\b)",
             re.IGNORECASE,
         )
         index_sym_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]\s*$")
@@ -2217,7 +2446,7 @@ class BridgeDispatcher:
         try:
             for expr in expressions:
                 expr_s = str(expr).strip()
-                if cli_cmd_re.match(expr_s):
+                if cli_cmd_re.match(expr_s) and not (expr_s == "heap" and "heap" in bases):
                     results[expr_s] = {
                         "ok": False,
                         "error": f"'{expr_s}' looks like a GDB/pwndbg CLI command, not a C/GDB expression.",
@@ -2226,7 +2455,7 @@ class BridgeDispatcher:
                     continue
                 # Check compact memory helper expressions first
                 try:
-                    helper_res = self._eval_helper_expr(expr_s, bases)
+                    helper_res = self._eval_helper_expr(expr_s, mappings, bases)
                     if helper_res is not None:
                         results[expr_s] = helper_res
                         continue
@@ -2235,7 +2464,7 @@ class BridgeDispatcher:
                     continue
 
                 try:
-                    val = gdb.parse_and_eval(expr_s)
+                    val = gdb.parse_and_eval(self._expand_addr_expr(expr_s, mappings, bases))
                     results[expr_s] = {
                         "ok": True,
                         "type": str(val.type),

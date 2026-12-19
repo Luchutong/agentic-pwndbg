@@ -18,6 +18,14 @@ from pathlib import Path
 from typing import Any
 
 from agentic_pwndbg import protocol
+from agentic_pwndbg.server.attach_sync import (
+    ManagedDriver,
+    fire_driver_release,
+    is_pid_alive,
+    is_pid_stopped,
+    validate_release_driver,
+    wait_until_inferior_resumed,
+)
 from agentic_pwndbg.server.budget import apply_response_budget, apply_text_budget
 from agentic_pwndbg.server.inferior_io import InferiorIO
 
@@ -25,6 +33,12 @@ _PWNDBG_CANDIDATE_PATHS = (
     Path.home() / "pwndbg" / "gdbinit.py",
     Path("/usr/share/pwndbg/gdbinit.py"),
     Path("/opt/pwndbg/gdbinit.py"),
+)
+_EXEC_METHODS = (
+    protocol.METHOD_RUN,
+    protocol.METHOD_RESTART,
+    protocol.METHOD_TRACE,
+    protocol.METHOD_HEAP_TRACE,
 )
 
 
@@ -88,6 +102,7 @@ class GdbSession:
         self.sock_path = self.scratch_dir / "bridge.sock"
 
         self.io = InferiorIO()
+        self.driver: ManagedDriver | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None
         self._rx_buf = bytearray()
@@ -375,29 +390,25 @@ class GdbSession:
         io_drain_max_bytes: int = 8192,
         prefer_syscall_stop_grace_ms: int = 0,
         prior_stdout: bytes = b"",
+        release_driver: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Send one NDJSON RPC request and return the structured response dict."""
         if self.closed or self._sock is None:
             raise RuntimeError(f"Debug session {self.session_id} is closed")
-        if self._desynced:
-            raise RuntimeError(
-                f"Debug session {self.session_id} is out of sync after an unrecovered timeout; call debug_restart."
-            )
-
         req = protocol.RpcRequest(method=method, params=params or {})
         timeout_s = max(0.2, timeout_ms / 1000.0)
+        release_spec = validate_release_driver(release_driver) if release_driver is not None else None
+        is_exec_method = method in _EXEC_METHODS
 
         with self._rpc_lock:
             if self.closed or self._sock is None:
                 raise RuntimeError(f"Debug session {self.session_id} is closed")
+            if self._desynced:
+                raise RuntimeError(
+                    f"Debug session {self.session_id} is out of sync after an unrecovered timeout; call debug_restart."
+                )
             if method == protocol.METHOD_INIT_TARGET and params:
                 self.target_mode = str(params.get("mode") or "launch")
-            is_exec_method = method in (
-                protocol.METHOD_RUN,
-                protocol.METHOD_RESTART,
-                protocol.METHOD_TRACE,
-                protocol.METHOD_HEAP_TRACE,
-            )
             if is_exec_method:
                 self.inferior_state = "running"
 
@@ -410,9 +421,46 @@ class GdbSession:
                 deadline=time.monotonic() + timeout_s,
                 prior_stdout=prior_stdout if is_exec_method else b"",
             )
+            release_thread = None
+            release_result: dict[str, Any] = {"ok": True, "actions": [], "skipped": True}
+            resp: dict[str, Any]
+
+            def release_after_resume(
+                spec: dict[str, Any], driver: ManagedDriver | None, stopped_pid: int | None
+            ) -> None:
+                nonlocal release_result
+                if stopped_pid is not None and not wait_until_inferior_resumed(stopped_pid, stop_watch):
+                    return
+                if stop_watch.wait(spec["delay_ms"] / 1000):
+                    return
+                # The inferior can stop again before GDB has serialized the stop response.
+                if stopped_pid is not None and not wait_until_inferior_resumed(
+                    stopped_pid, stop_watch, timeout_s=0
+                ):
+                    return
+                if not stop_watch.is_set() and not self.closed:
+                    release_result = fire_driver_release(spec, driver=driver)
+
             self._sock.settimeout(timeout_s)
             try:
+                stopped_pid = None
+                if (
+                    is_exec_method
+                    and release_spec is not None
+                    and self.target_mode not in ("remote", "rr_replay")
+                ):
+                    pid = self.inferior_pid
+                    if pid is not None and is_pid_stopped(pid):
+                        stopped_pid = pid
                 self._sock.sendall(req.to_line())
+                if is_exec_method and release_spec is not None:
+                    release_thread = threading.Thread(
+                        target=release_after_resume,
+                        args=(release_spec, self.driver, stopped_pid),
+                        name=f"driver-release-{self.session_id}",
+                        daemon=True,
+                    )
+                    release_thread.start()
                 resp = self._read_matching_response(req.id, timeout_s)
             except TimeoutError:
                 stop_watch.set()
@@ -427,7 +475,7 @@ class GdbSession:
                     resp = self._read_matching_response(req.id, 4.0)
                 except TimeoutError:
                     self._desynced = True
-                    return {
+                    resp = {
                         "ok": False,
                         "timed_out": True,
                         "timeout_ms": timeout_ms,
@@ -436,34 +484,27 @@ class GdbSession:
                             "message": f"'{method}' timed out after {timeout_ms}ms and did not stop after SIGINT.",
                         },
                     }
-                if trigger.get("reason"):
-                    resp["until_matched"] = trigger["reason"]
-                    if (
-                        method == protocol.METHOD_HEAP_TRACE
-                        and resp.get("stopped_reason") == "signal"
-                        and resp.get("signal") in (None, "SIGINT")
-                    ):
-                        resp["stopped_reason"] = trigger["reason"]
-                else:
+                if not trigger.get("reason"):
                     resp["timed_out"] = True
                     resp["timeout_ms"] = timeout_ms
-                self._sync_metadata_and_io(
-                    method,
-                    resp,
-                    until_output=until_output,
-                    until_output_regex=until_output_regex,
-                    until_output_b64=until_output_b64,
-                    io_drain_max_bytes=io_drain_max_bytes,
-                    prior_stdout=prior_stdout,
-                )
-                return self._finalize(resp, method, apply_budget=apply_budget)
             except OSError as exc:
                 raise RuntimeError(f"Bridge socket error during '{method}': {exc}") from exc
             finally:
                 stop_watch.set()
+                if release_thread is not None:
+                    # Stdin and FIFO writes are each bounded by 1.5 seconds.
+                    release_thread.join(timeout=3.25)
                 if watcher_thread is not None:
                     watcher_thread.join(timeout=0.5)
 
+            if release_thread is not None:
+                resp["driver_release"] = (
+                    {"ok": False, "error": "Driver release is still running"}
+                    if release_thread.is_alive()
+                    else release_result
+                )
+            if self._desynced:
+                return resp
             if trigger.get("reason"):
                 resp["until_matched"] = trigger["reason"]
                 if (
@@ -498,18 +539,16 @@ class GdbSession:
         pid = resp.get("inferior_pid")
         if isinstance(pid, int) and pid > 0:
             self.inferior_pid = pid
-            if resp.get("alive") is True:
+            if method == protocol.METHOD_INIT_TARGET and resp.get("mode") == "attach" and is_pid_alive(pid):
+                self.inferior_state = "paused"
+                resp["inferior_state"] = self.inferior_state
+            elif resp.get("alive") is True:
                 self.inferior_state = "paused"
         elif resp.get("alive") is False:
             self.inferior_pid = None
             self.inferior_state = "exited" if stop_kind == "exited" else "not_started"
 
-        if method in (
-            protocol.METHOD_RUN,
-            protocol.METHOD_RESTART,
-            protocol.METHOD_TRACE,
-            protocol.METHOD_HEAP_TRACE,
-        ):
+        if method in _EXEC_METHODS:
             paused_reason = resp.get("paused_reason")
             if not paused_reason:
                 if resp.get("alive") is False and stop_kind == "exited":
@@ -568,6 +607,12 @@ class GdbSession:
                 resp["inferior_stdout_delta"] = delta["text"]
                 if "hex_preview" in delta:
                     resp["inferior_stdout_hex"] = delta["hex_preview"]
+            if self.driver is not None:
+                driver_delta = self.driver.read_delta()
+                resp["driver_alive"] = self.driver.is_alive()
+                for stream in ("stdout", "stderr"):
+                    if preview := driver_delta[f"{stream}_text_preview"]:
+                        resp[f"driver_{stream}_delta"] = preview
 
     def _finalize(self, resp: dict[str, Any], method: str, *, apply_budget: bool) -> dict[str, Any]:
         if not apply_budget:
@@ -597,7 +642,13 @@ class GdbSession:
         if self.closed:
             return
         self.closed = True
+        try:
+            self._close_gdb()
+        finally:
+            if self.driver is not None:
+                self.driver.close()
 
+    def _close_gdb(self) -> None:
         # Coordinate with any in-flight RPC call without racing on `_rx_buf`
         acquired = self._rpc_lock.acquire(timeout=0.5)
         if not acquired:
