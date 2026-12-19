@@ -43,7 +43,7 @@ CONSTRAINT_KEYS = (
     "semantic",
 )
 
-TERMINATORS = ("ret", "syscall", "jmp", "call", "any")
+TERMINATORS = ("ret", "retf", "syscall", "jmp", "call", "any")
 
 _REGISTER_NAMES = {
     "rax",
@@ -117,6 +117,7 @@ for _n in range(0, 31):
 _TERM_KIND = {
     "ret": "ret",
     "ret_imm": "ret",
+    "retf": "retf",
     "syscall": "syscall",
     "jmp": "jmp",
     "call": "call",
@@ -152,6 +153,8 @@ _SEMANTIC_ENV_KEYS = {
     "has_branch",
     "has_endbr64",
     "unknown_effects",
+    "has_privileged",
+    "uses_32bit",
     "terminator",
     "offset",
 }
@@ -249,6 +252,8 @@ class SemanticFilter:
             "has_branch": bool(entry.get("has_branch")),
             "has_endbr64": bool(entry.get("has_endbr64")),
             "unknown_effects": bool(entry.get("unknown_effects")),
+            "has_privileged": bool(entry.get("has_privileged")),
+            "uses_32bit": bool(entry.get("uses_32bit")),
             "terminator": entry.get("terminator"),
             "offset": int(offsets[0]),
         }
@@ -491,6 +496,9 @@ def build_spec(
 
     if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 10:
         raise ValueError("depth must be an integer between 1 and 10")
+    if preset_val == "ret2csu" and depth < 8:
+        # Classic __libc_csu_init pop chain is 8 instructions; auto-raise the window.
+        depth = 8
     if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= 100:
         raise ValueError("limit must be an integer between 1 and 100")
     if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
@@ -513,21 +521,25 @@ def build_spec(
     if term_raw not in TERMINATORS:
         raise ValueError(f"Unsupported terminator {terminator!r}; expected one of {list(TERMINATORS)}")
     if term_raw == "any":
-        allowed_terms = {"ret", "syscall", "jmp", "call"}
+        allowed_terms = {"ret", "retf", "syscall", "jmp", "call"}
     elif term_raw == "ret":
         allowed_terms = {"ret"}
     else:
         allowed_terms = {term_raw}
     if preset_val == "syscall":
         allowed_terms.add("syscall")
-    if preset_val == "ret2csu":
+    if preset_val == "ret2csu" and term_raw == "ret":
+        # Default/`ret` query for ret2csu includes both the call gadget and the pop chain;
+        # an explicit terminator='call' restricts results to the call gadget only.
         allowed_terms.add("call")
 
     policy_set = {"ret", "syscall"}
-    if "call" in allowed_terms or preset_val == "ret2csu":
+    if "call" in allowed_terms:
         policy_set.add("call")
     if "jmp" in allowed_terms:
         policy_set.add("jmp")
+    if "retf" in allowed_terms:
+        policy_set.add("retf")
     policy = tuple(sorted(policy_set))
 
     c = validate_constraints(constraints)
@@ -536,8 +548,14 @@ def build_spec(
         # Valid request that simply cannot match anything; keep values for hint generation.
         pass
     c["max_insns"] = max_insns
+    asm_mentions_syscall = bool(asm_val and "syscall" in asm_val.lower())
+    regex_mentions_syscall = bool(regex_text and "syscall" in regex_text.lower())
     c["_effective_allow_syscall"] = bool(
-        c["allow_syscall"] or preset_val == "syscall" or "syscall" in allowed_terms
+        c["allow_syscall"]
+        or preset_val == "syscall"
+        or "syscall" in allowed_terms
+        or asm_mentions_syscall
+        or regex_mentions_syscall
     )
 
     return {
@@ -569,6 +587,13 @@ def _public_constraints(c: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+_SYSCALL_PRESET_NOTE = (
+    " Note: preset='syscall' only matches gadgets whose entry instruction is syscall/svc "
+    "(optionally after endbr64/bti) with a single syscall; for prefixed or multi-syscall "
+    "variants omit preset and use terminator='syscall' or regex/asm."
+)
+
+
 def _entry_term_kind(entry: dict[str, Any]) -> str:
     return _TERM_KIND.get(str(entry.get("terminator")), str(entry.get("terminator")))
 
@@ -587,21 +612,43 @@ def _preset_matches(entry: dict[str, Any], preset: str) -> bool:
     if preset == "leave_ret":
         return "leave_ret" in tags
     if preset == "syscall":
-        return "syscall" in tags and term_kind in ("ret", "syscall")
+        if "syscall" not in tags or term_kind not in ("ret", "syscall"):
+            return False
+        # Preset-level noise guard: the syscall/svc must be the entry instruction
+        # (optionally preceded by endbr64/bti) and occur exactly once. Prefixed
+        # variants such as `imul ax, ax ; syscall` stay available via
+        # terminator='syscall' (without preset) or regex/asm.
+        norm = _strip_endbr(normalize_asm(asm))
+        parts = [p.strip() for p in norm.split(" ; ")]
+        if not parts:
+            return False
+        first = parts[0]
+        is_syscall = first == "syscall" or first.startswith("svc")
+        if not is_syscall:
+            return False
+        return sum(1 for p in parts if p == "syscall" or p.startswith("svc")) == 1
     if preset == "pivot":
         return "stack_pivot" in tags and term_kind == "ret"
     if preset == "write_mem":
         return bool(entry.get("writes_memory")) and term_kind == "ret"
     if preset == "ret2csu":
-        if "call" not in asm:
-            return False
-        first = (
-            "mov rdx, r15" in asm and "mov rsi, r14" in asm and "mov edi, r13d" in asm
-        )
-        second = (
-            "mov rdx, r14" in asm and "mov rsi, r13" in asm and "mov edi, r12d" in asm
-        )
-        return first or second
+        if term_kind == "call":
+            if "call qword ptr [" not in asm:
+                return False
+            first = (
+                "mov rdx, r15" in asm and "mov rsi, r14" in asm and "mov edi, r13d" in asm
+            )
+            second = (
+                "mov rdx, r14" in asm and "mov rsi, r13" in asm and "mov edi, r12d" in asm
+            )
+            return first or second
+        if term_kind == "ret":
+            # Classic __libc_csu_init pop chain (optionally preceded by `add rsp, 8`).
+            parts = [p.strip() for p in asm.split(";")]
+            pops = [p for p in parts if p.startswith("pop ")]
+            needed = {"pop rbx", "pop rbp", "pop r12", "pop r13", "pop r14", "pop r15"}
+            return needed.issubset(set(pops)) and parts and parts[-1] == "ret"
+        return False
     return False
 
 
@@ -702,21 +749,71 @@ def _constraint_failure(
     return None
 
 
-def _sort_key(entry: dict[str, Any], avoid_provided: bool) -> tuple[Any, ...]:
+def _sort_key(
+    entry: dict[str, Any],
+    avoid_provided: bool,
+    spec: dict[str, Any] | None = None,
+) -> tuple[Any, ...]:
+    """Cleanliness-first ordering.
+
+    1. bad bytes (0x00/0x0a) soft penalty when no avoid_bytes given
+    2. terminator kind: near `ret` < `ret_imm` < syscall/jmp/call < `retf`
+    3. syscall preset: `syscall ; ret` / `syscall` before prefixed noise
+    4. no privileged instructions
+    5. no memory access / unknown effects
+    6. no intermediate branches
+    7. no stack_pivot (unless the query itself is `pivot`)
+    8. no 32-bit partial-register ops (e.g. 32-bit `esp` pivots on x86_64)
+    9. numeric stack delta (ret_imm/pivot None ranked later unless expected)
+    10. depth, stack_delta magnitude, offset, asm (stable pagination)
+    """
+    preset = (spec or {}).get("preset")
+    tags = set(entry.get("tags") or [])
     raw = bytes.fromhex(str(entry.get("bytes", "")))
     soft_bad = 0 if avoid_provided else (1 if (0x00 in raw or 0x0A in raw) else 0)
-    has_mem = 1 if (
-        entry.get("reads_memory")
-        or entry.get("writes_memory")
-        or entry.get("unknown_effects")
-    ) else 0
+    term = str(entry.get("terminator") or "")
+    if term == "ret":
+        term_rank = 0
+    elif term == "ret_imm":
+        term_rank = 1
+    elif term == "retf":
+        term_rank = 4
+    else:
+        term_rank = 2
+
+    syscall_rank = 0
+    if preset == "syscall":
+        norm = _strip_endbr(normalize_asm(str(entry.get("asm", ""))))
+        if norm == "syscall ; ret":
+            syscall_rank = 0
+        elif norm == "syscall":
+            syscall_rank = 1
+        elif norm.startswith("syscall"):
+            syscall_rank = 2
+        else:
+            syscall_rank = 3
+
+    privileged = 1 if (entry.get("has_privileged") or "privileged" in tags) else 0
+    has_mem = 1 if (entry.get("reads_memory") or entry.get("writes_memory")) else 0
+    unknown = 1 if entry.get("unknown_effects") else 0
+    branch = 1 if entry.get("has_branch") else 0
+    pivot = 1 if ("stack_pivot" in tags and preset != "pivot") else 0
+    uses32 = 1 if entry.get("uses_32bit") else 0
     sd = entry.get("stack_delta")
-    sd_key = 10**9 if sd is None else abs(int(sd))
+    sd_none = 0 if (sd is not None or preset == "pivot") else 1
+    sd_key = 0 if sd is None else abs(int(sd))
     offsets = entry.get("offsets") or [0]
     return (
         soft_bad,
-        1 if entry.get("has_branch") else 0,
+        syscall_rank,
+        term_rank,
+        privileged,
         has_mem,
+        unknown,
+        branch,
+        pivot,
+        uses32,
+        sd_none,
         int(entry.get("depth") or 0),
         sd_key,
         int(offsets[0]),
@@ -743,6 +840,7 @@ def _format_row(
         row["addr"] = hex(int(base) + offset)
     row["asm"] = entry["asm"]
     row["bytes"] = entry["bytes"]
+    row["terminator"] = entry.get("terminator")
     row["stack_delta"] = entry.get("stack_delta")
     row["tags"] = list(entry.get("tags") or [])
     if detailed:
@@ -762,6 +860,8 @@ def _format_row(
                 "has_branch": bool(entry.get("has_branch")),
                 "has_endbr64": bool(entry.get("has_endbr64")),
                 "unknown_effects": bool(entry.get("unknown_effects")),
+                "has_privileged": bool(entry.get("has_privileged")),
+                "uses_32bit": bool(entry.get("uses_32bit")),
                 "also_at_count": len(others),
                 "also_at": [hex(o) for o in others[:5]],
             }
@@ -809,7 +909,7 @@ def execute(gadgets: list[dict[str, Any]], spec: dict[str, Any], module: Any) ->
     stats["unique_asm"] = len({str(e.get("asm", "")) for e in matched})
 
     avoid_provided = c["avoid_bytes"] is not None
-    matched.sort(key=lambda e: _sort_key(e, avoid_provided))
+    matched.sort(key=lambda e: _sort_key(e, avoid_provided, spec))
 
     items: list[tuple[dict[str, Any], int]] = []
     for entry in matched:
@@ -846,18 +946,40 @@ def execute(gadgets: list[dict[str, Any]], spec: dict[str, Any], module: Any) ->
             if excluded:
                 name, count = max(excluded.items(), key=lambda kv: kv[1])
                 friendly = name.removeprefix("excluded_")
-                hint = (
-                    f"All {stats['matched_before_constraints']} matched gadgets were filtered out "
-                    f"(largest filter: {friendly}={count}); try relaxing that constraint or use a "
-                    "different preset."
-                )
-                if friendly == "insns":
+                total = stats["matched_before_constraints"]
+                if friendly == "syscall":
                     hint = (
-                        f"All {stats['matched_before_constraints']} matched gadgets were filtered by "
-                        f"instruction-count limits (depth={spec['depth']}, "
-                        f"min_insns={c['min_insns']}, max_insns={c['max_insns']}); try increasing depth "
-                        "or relaxing insn limits."
+                        f"All {total} matched gadgets were filtered out because they contain "
+                        f"`syscall` (largest filter: syscall={count}); set "
+                        "constraints.allow_syscall=true (or use preset='syscall' / "
+                        "terminator='syscall') to include them."
                     )
+                elif friendly == "insns":
+                    hint = (
+                        f"All {total} matched gadgets were filtered by instruction-count limits "
+                        f"(depth={spec['depth']}, min_insns={c['min_insns']}, "
+                        f"max_insns={c['max_insns']}); try increasing depth or relaxing insn limits."
+                    )
+                elif friendly == "stack":
+                    hint = (
+                        f"All {total} matched gadgets were filtered by constraints.stack_delta "
+                        f"(largest filter: stack={count}). Note gadgets with variable/unknown "
+                        "stack effect (stack_delta=None, e.g. leave;ret, mov/xchg rsp, retf) are "
+                        "excluded conservatively; relax stack_delta to include them."
+                    )
+                elif friendly == "semantic":
+                    hint = (
+                        f"All {total} matched gadgets were filtered by constraints.semantic "
+                        f"(largest filter: semantic={count}); simplify or relax the expression."
+                    )
+                else:
+                    hint = (
+                        f"All {total} matched gadgets were filtered out "
+                        f"(largest filter: {friendly}={count}); try relaxing that constraint or "
+                        "use a different preset."
+                    )
+        if spec.get("preset") == "syscall" and hint is not None:
+            hint += _SYSCALL_PRESET_NOTE
     elif spec["offset"] >= total_matched:
         hint = (
             f"offset={spec['offset']} is beyond total_matched={total_matched}; use a smaller offset."

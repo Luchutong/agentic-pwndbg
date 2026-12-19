@@ -116,13 +116,78 @@ Optional flags:
 
 `find_gadgets` scans an ELF module's executable PT_LOAD segments with Capstone (terminator-driven reverse disassembly for x86_64/x86/aarch64) and returns structured, deduplicated gadgets. It is a **find/verify** tool: it does not construct ROP chains, search `one_gadget` candidates, or generate exploits. On AArch64, `ret`/`svc`/`br`/`blr` terminators and `sp` adjustments/pivots are modelled (`has_endbr64` also tracks leading `bti`).
 
-- **Module selection**: with `session_id`, pass `module` = `libc` | `pie`/`binary`/`exe` | `ld`/`loader` | an address (`0x7ffff7dd0000`, reverse-looked-up) | a path substring, or `path`. `libc` always resolves to the libc actually loaded in the session (never the host libc or `ld.so` symbols). Without `session_id`, pass `path='/path/to/elf'` for static scanning (offsets only).
+### Parameters
+
+| Parameter | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `session_id` | string \| null | `null` | Debug session id. With it, `module` resolves live mappings and `verify` checks process memory; without it use `path` for static scans. |
+| `module` | string \| null | `null` | Session module selector: `libc` \| `pie`/`binary`/`exe` \| `ld`/`loader` \| `0x<addr>` reverse lookup \| path substring/basename. `libc` never falls back to host libc or `ld.so`. |
+| `path` | string \| null | `null` | ELF file path. With `session_id` and no `module`: scan that file and attach the mapped base. Without `session_id`: static scan (offsets only, no `addr`/verify). If `module` is also set in a session, `module` takes precedence and a warning is returned. |
+| `preset` | enum \| null | `null` | Semantic template (not a fixed address): `pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`. |
+| `asm` | string \| null | `null` | Normalized Intel asm template, lowercase with `" ; "` separators (e.g. `'pop rdi ; ret'`). A leading `endbr64 ; ` is ignored unless included. |
+| `regex` | string \| null | `null` | Regex searched against normalized asm (case-insensitive, max 256 chars). preset/asm/regex combine with AND. |
+| `depth` | int | `6` | Max instructions per gadget (1–10). `ret2csu` auto-raises effective depth to 8. |
+| `terminator` | enum | `ret` | `ret` (near `ret`/`ret_imm` only, excludes `retf`), `retf`, `syscall`, `jmp`, `call`, or `any` (all kinds incl. `retf`). Indirect register/memory call/jmp terminators are included only when terminator is `call`, `jmp`, or `any`; they are excluded from default `ret` and `syscall` scans. |
+| `constraints` | object \| null | `null` | Optional filters, see table below. |
+| `unique` | bool | `true` | `true` groups identical gadget bytes across offsets into one row; `false` expands every offset. |
+| `limit` | int | `10` | Page size (1–100). |
+| `offset` | int | `0` | Pagination start index into matched items. |
+| `detailed` | bool | `false` | Include extended fields: `length`, `depth`, `reads_memory`, `writes_memory`, `regs_read`, `regs_write`, `has_branch`, `has_endbr64`, `unknown_effects`, `has_privileged`, `uses_32bit`, `also_at_count`, `also_at`. |
+| `verify` | bool | `true` | With `session_id`, compare scanned bytes with process memory at `base+offset`; mismatches are filtered and reported in `warnings`. |
+| `semantic_timeout_ms` | int | `250` | Wall-clock budget for `constraints.semantic` in ms (10–5000). |
+
+### Constraints (`constraints` object)
+
+| Field | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `avoid_bytes` | list of hex strings | `null` | Reject gadgets whose raw code bytes contain any of these bytes, e.g. `['0x0a', '0x00']`. |
+| `min_insns` / `max_insns` | int | `1` / `depth` | Instruction-count bounds. |
+| `no_branches` | bool | `true` | Exclude gadgets with an intermediate jcc/jmp/call (jump instructions are always terminators and cannot appear mid-gadget). |
+| `reads_memory` / `writes_memory` | bool \| null | `null` | `false` = forbid that memory access, `true` = require it; conservative on `unknown_effects`. |
+| `must_not_clobber` | list of regs | `[]` | Reject gadgets whose `regs_write` intersects this list (conservative on `unknown_effects`). |
+| `stack_delta` | `{min, max}` | `null` | Net `rsp` change including the `ret` pop (`pop rdi ; ret` = 16); gadgets with `stack_delta=None` (e.g. `leave;ret`, `mov/xchg rsp`, `retf`) are excluded conservatively. |
+| `require_endbr64` | bool | `false` | Require a leading `endbr64` (AArch64: `bti`). |
+| `allow_syscall` | bool | `false` | Exclude gadgets containing a side `syscall` unless allowed. Auto-enabled when `preset='syscall'`, `terminator='syscall'`/`'any'`, or `asm`/`regex` explicitly mentions `syscall`. |
+| `semantic` | string | `null` | Safe boolean expression over gadget fields: `asm`, `bytes`, `depth`, `length`, `stack_delta`, `reads_memory`, `writes_memory`, `regs_read`, `regs_write`, `tags`, `has_branch`, `has_endbr64`, `unknown_effects`, `has_privileged`, `uses_32bit`, `terminator`, `offset` (no calls/attributes/subscripts), e.g. `"'rdi' in regs_write and not writes_memory"`. Bounded by `semantic_timeout_ms`. |
+
+### Presets & matching rules
+
+- `pop_rdi` / `pop_rsi` / `pop_rdx` / `pop_rax` / `pop_rcx` / `pop_rbp`: target register's final write is `pop <reg>`, ends in near `ret`, no intermediate branch; extra pops allowed (`pop rsi ; pop r15 ; ret`).
+- `leave_ret`: `leave ; ret` (optional leading `endbr64`).
+- `syscall`: clean entry gadgets only — `syscall`/`svc` is the first instruction after optional `endbr64`/`bti` and occurs exactly once, e.g. `syscall`, `syscall ; ret`, or `syscall ; <non-syscall suffix> ; ret`. Suffixes are allowed, but those containing memory access, privileged instructions, or 32-bit ops rank lower; gadgets with a second syscall are excluded. Prefix-noise forms like `imul ax, ax ; syscall` are excluded from this preset — omit `preset` and use `terminator='syscall'` or `regex`/`asm` instead.
+- `pivot`: stack pivots (`leave ; ret`, `pop rsp ; ret`, `mov/xchg rsp, ... ; ret`); full 64-bit pivots rank before 32-bit `esp` pivots.
+- `write_mem`: gadgets that write memory and end in near `ret`.
+- `ret2csu`: matches both the `__libc_csu_init` pop chain (`pop rbx/rbp/r12-r15 ; ret`, optionally after `add rsp, 8`; effective depth auto-raised to 8) and the setup call gadget (`mov rdx/rsi/edi ... ; call qword ptr [r15+rbx*8]`, or `r15/r14/r13d` variant). With `terminator='call'`, only the call gadget is returned.
+
+### Addresses, ranking & output
+
+- **Module resolution**: with `session_id`, `module` resolves live mappings; `libc` is always the libc loaded in the session. Without `session_id`, pass `path` for a static scan (offsets only, no `addr`/verify). If both `module` and `path` are passed with a session, `module` takes precedence and a warning is emitted; without a session, `path` is scanned and `module` is only a label hint.
 - **Addresses**: offsets are ELF virtual addresses relative to the module load base (`addr = base + offset`). The returned `id` (`libc+0x2a3e5`, `pie+0x1234`) can be passed directly to `debug_breakpoints`, `inspect_memory`, or `eval_batch`.
-- **Matching**: `preset` is a semantic template (e.g. `pop_rsi` also matches `pop rsi ; pop r15 ; ret`), `asm` matches normalized Intel syntax (`'pop rdi ; ret'`), and `regex` searches normalized asm; all combine with AND.
-- **Constraints** (`constraints` object): `avoid_bytes` (hex byte list, e.g. `['0x0a','0x00']`), `min_insns`/`max_insns`, `no_branches` (default `true`), `reads_memory`/`writes_memory` (`false` = forbid, `true` = require), `must_not_clobber`, `stack_delta` `{min,max}` (includes the `ret` pop; `pop rdi ; ret` = 16), `require_endbr64`, `allow_syscall`, and an opt-in safe boolean `semantic` expression over gadget fields (e.g. `'rdi' in regs_write and not writes_memory`, no calls/attributes/subscripts) bounded by `semantic_timeout_ms` (default 250ms).
-- **Results**: compact rows (`id`, `module`, `offset`, `addr`, `asm`, `bytes`, `stack_delta`, `tags`, `verified`) plus `stats` funnel counters and a `hint` when filters eliminate all candidates; `detailed=true` adds length/depth/registers/branch/endbr64 and duplicate offsets (`also_at`). `unique=true` merges identical gadget bytes; `unique=false` expands every offset. `offset`/`limit` paginate (limit ≤ 100).
-- **Verification**: with `session_id` and `verify=true` (default), bytes are compared against process memory at `base+offset`; mismatches are filtered and reported in `warnings`.
-- **Caching**: indexes are cached under `~/.cache/agentic-pwndbg/gadgets` (override with `AGENTIC_PWNDBG_CACHE_DIR`) keyed by ELF SHA-256, architecture, depth tier, terminator policy and Capstone version. Large scans are parallelized with forked worker processes (`AGENTIC_PWNDBG_SCAN_WORKERS=1` disables this). Pass `debug_start(..., prebuild_gadget_index=true)` to warm indexes for loaded `libc`/`pie`/`ld` in a background thread (poll via `SessionManager.gadget_prebuild_status(session_id)`).
+- **Ranking**: cleanliness-first — near `ret` before `ret_imm`/`retf`; no privileged instructions (`in`/`out`/`cli`/`sti`/...), no memory access or `unknown_effects`, no intermediate branch, no stack pivot (unless `preset='pivot'`), no 32-bit partial-register ops (e.g. `xchg esp, eax`); then lower depth, `stack_delta`, offset. For `preset='syscall'`: `syscall ; ret` > `syscall` > other clean entry suffixes.
+- **Output**: compact rows `id`, `module`, `offset`, `addr`, `asm`, `bytes`, `terminator`, `stack_delta`, `tags`, `verified`; plus `total_matched`, `returned`, `has_more`, `stats`, optional `hint`, and `warnings`. `stats` holds funnel counts where `matched_before_constraints` is the raw candidate count before constraints and uniqueness; `total_matched` is after filtering/deduplication. 0 results returns a `hint` naming the largest filter and any escape hatch (including the `preset='syscall'` entry rule). `detailed=true` adds the extended fields listed above.
+- **Verification & caching**: with `session_id` and `verify=true`, bytes at `base+offset` are compared with process memory; mismatches are filtered and reported in `warnings`. Indexes are cached under `~/.cache/agentic-pwndbg/gadgets` (override with `AGENTIC_PWNDBG_CACHE_DIR`) keyed by ELF SHA-256, architecture, depth tier, terminator policy and Capstone version. Large scans are parallelized with forked worker processes (`AGENTIC_PWNDBG_SCAN_WORKERS=1` disables this). Pass `debug_start(..., prebuild_gadget_index=true)` to warm indexes for loaded `libc`/`pie`/`ld` in a background thread (poll via `SessionManager.gadget_prebuild_status(session_id)`).
+
+### Example
+
+```python
+# Live session: clean pop rdi gadgets in the session's libc, avoiding newline/NUL bytes
+find_gadgets(
+    session_id="...",
+    module="libc",
+    preset="pop_rdi",
+    constraints={"avoid_bytes": ["0x0a", "0x00"], "no_branches": True},
+    limit=5,
+)
+
+# ret2csu from the target binary (returns pop chain + indirect call setup gadget)
+find_gadgets(session_id="...", module="pie", preset="ret2csu", detailed=True)
+
+# Clean syscall entry gadgets in libc
+find_gadgets(session_id="...", module="libc", preset="syscall", limit=5)
+
+# Static scan without a session (offsets only)
+find_gadgets(path="/path/to/libc.so.6", preset="pop_rdi", constraints={"stack_delta": {"min": 16, "max": 16}})
+```
 
 
 ### Programmatic API (for ROP builders / internal consumers)

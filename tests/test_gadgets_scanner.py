@@ -208,3 +208,66 @@ def test_aarch64_scanning_and_semantics() -> None:
 
     # ret* / br terminators are only produced when requested via policy.
     assert scan("c0035fd6", policy=("syscall",)) == []
+
+
+def test_memory_indirect_call_jmp_terminators() -> None:
+    csu = bytes.fromhex("4c89f24c89ee4489e741ff14df")
+    assert scan_code_blob(csu, depth=6) == []  # default policy does not index indirect calls
+    gadgets = scan_code_blob(csu, depth=6, policy=("ret", "syscall", "call"))
+    g = _by_asm(
+        gadgets,
+        "mov rdx, r14 ; mov rsi, r13 ; mov edi, r12d ; call qword ptr [r15 + rbx*8]",
+    )
+    assert g["offsets"] == [0]
+    assert g["terminator"] == "call"
+    assert g["reads_memory"] is True
+    assert "call" in g["tags"]
+    assert g["has_branch"] is False
+
+    jmp_mem = scan_code_blob(bytes.fromhex("ff25deadbeef"), policy=("jmp",))
+    assert any(
+        g["terminator"] == "jmp" and g["asm"].startswith("jmp qword ptr [rip") for g in jmp_mem
+    )
+    # Bare register form still works alongside memory forms.
+    assert any(g["asm"] == "call rax" and g["terminator"] == "call"
+               for g in scan_code_blob(bytes.fromhex("ffd0"), policy=("call",)))
+
+
+def test_privileged_and_32bit_tags() -> None:
+    out = _by_asm(scan_code_blob(bytes.fromhex("ef5fc3")), "out dx, eax ; pop rdi ; ret")
+    assert out["has_privileged"] is True
+    assert "privileged" in out["tags"]
+
+    clean = _by_asm(scan_code_blob(bytes.fromhex("5fc3")), "pop rdi ; ret")
+    assert clean["has_privileged"] is False
+    assert clean["uses_32bit"] is False
+    assert "privileged" not in clean["tags"]
+
+    xchg32 = _by_asm(scan_code_blob(bytes.fromhex("94c3")), "xchg esp, eax ; ret")
+    assert xchg32["uses_32bit"] is True
+    assert "32bit_reg" in xchg32["tags"]
+
+    xchg64 = _by_asm(scan_code_blob(bytes.fromhex("4894c3")), "xchg rsp, rax ; ret")
+    assert xchg64["uses_32bit"] is False
+    assert "32bit_reg" not in xchg64["tags"]
+
+
+def test_retf_policy_and_semantics() -> None:
+    # retf is not indexed under the default near-ret policy.
+    assert scan_code_blob(bytes.fromhex("5fcb")) == []
+    retf = _by_asm(scan_code_blob(bytes.fromhex("5fcb"), policy=("ret", "retf")), "pop rdi ; retf")
+    assert retf["terminator"] == "retf"
+    assert "retf" in retf["tags"]
+    assert "ret" not in retf["tags"]
+    assert retf["stack_delta"] is None
+    retf_imm = _by_asm(
+        scan_code_blob(bytes.fromhex("5fca1000"), policy=("retf",)), "pop rdi ; retf 0x10"
+    )
+    assert retf_imm["terminator"] == "retf"
+    assert "ret" not in retf_imm["tags"]
+
+
+def test_prefixed_call_is_detected_as_intermediate_branch() -> None:
+    g = _by_asm(scan_code_blob(bytes.fromhex("f2ffd05fc3")), "bnd call rax ; pop rdi ; ret")
+    assert g["has_branch"] is True
+    # Has_branch keeps such gadgets out of default no_branches queries.

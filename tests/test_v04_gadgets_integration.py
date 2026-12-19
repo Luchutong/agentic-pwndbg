@@ -139,6 +139,20 @@ def test_find_gadgets_session_resolution_verify_and_libc_scope(manager: SessionM
     assert static["module"]["base"] is None
     assert "addr" not in static["gadgets"][0]
 
+    # ---- both module and path with a session: module takes precedence + warning ----
+    both = find_gadgets(
+        manager,
+        session_id=sid,
+        module="libc",
+        path="/nonexistent/ignored.so",
+        preset="pop_rdi",
+        limit=1,
+        verify=False,
+    )
+    assert both["ok"] is True
+    assert both["module"]["module"] == "libc"
+    assert any("module takes precedence" in w for w in both.get("warnings", []))
+
     # ---- unknown module gives a clear error ----
     with pytest.raises(ValueError, match="not mapped"):
         find_gadgets(manager, session_id=sid, module="definitely_not_loaded")

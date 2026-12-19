@@ -35,6 +35,8 @@ class Gadget:
     has_endbr64: bool
     tags: tuple[str, ...]
     unknown_effects: bool
+    has_privileged: bool = False
+    uses_32bit: bool = False
     addr: int | None = None
     module: str = ""
     verified: bool | None = None
@@ -67,6 +69,8 @@ class Gadget:
             "has_endbr64": self.has_endbr64,
             "tags": list(self.tags),
             "unknown_effects": self.unknown_effects,
+            "has_privileged": self.has_privileged,
+            "uses_32bit": self.uses_32bit,
         }
         if self.addr is not None:
             out["addr"] = hex(self.addr)
@@ -143,6 +147,8 @@ def _row_to_gadget(row: dict[str, Any], module: resolver.ModuleResolution) -> Ga
         has_endbr64=bool(row.get("has_endbr64")),
         tags=tuple(row.get("tags") or ()),
         unknown_effects=bool(row.get("unknown_effects")),
+        has_privileged=bool(row.get("has_privileged")),
+        uses_32bit=bool(row.get("uses_32bit")),
         verified=row.get("verified"),
     )
 

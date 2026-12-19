@@ -17,7 +17,7 @@ import capstone
 from agentic_pwndbg.elf_reader import ElfFile
 from agentic_pwndbg.server.gadgets import scanner
 
-CACHE_FORMAT_VERSION = 1
+CACHE_FORMAT_VERSION = 3
 _DEPTH_TIERS = (4, 6, 8, 10)
 
 _MEMORY_CACHE: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
@@ -107,6 +107,8 @@ def _validate_payload(
         "has_endbr64",
         "tags",
         "unknown_effects",
+        "has_privileged",
+        "uses_32bit",
     }
     for entry in gadgets:
         if not isinstance(entry, dict):

@@ -19,10 +19,10 @@ from capstone import (
 
 from agentic_pwndbg.elf_reader import ElfFile
 
-INDEX_FORMAT_VERSION = 1
+INDEX_FORMAT_VERSION = 3
 
 SUPPORTED_ARCHES = ("x86_64", "x86", "aarch64")
-TERMINATOR_KINDS = ("ret", "syscall", "jmp", "call")
+TERMINATOR_KINDS = ("ret", "retf", "syscall", "jmp", "call")
 DEFAULT_POLICY: tuple[str, ...] = ("ret", "syscall")
 
 _PTRSIZE = {64: 8, 32: 4}
@@ -114,10 +114,84 @@ _ARM64_UNCONDITIONAL_STOP = {
 }
 
 
+# Privileged / dangerous instructions: indexed and tagged so ranking can push them
+# to the bottom (and agents can filter them via `constraints.semantic`).
+_PRIVILEGED_MNEMONICS = {
+    "in",
+    "insb",
+    "insw",
+    "insd",
+    "out",
+    "outsb",
+    "outsw",
+    "outsd",
+    "cli",
+    "sti",
+    "hlt",
+    "lgdt",
+    "lidt",
+    "lldt",
+    "ltr",
+    "lmsw",
+    "smsw",
+    "rdmsr",
+    "wrmsr",
+    "rdpmc",
+    "sysenter",
+    "sysexit",
+    "swapgs",
+    "iret",
+    "iretd",
+    "iretq",
+    "int",
+    "int1",
+    "int3",
+    "into",
+    "icebp",
+    "ud2",
+    "fnsave",
+    "fnstsw",
+    "frstor",
+    "invlpg",
+    "wbinvd",
+    "invd",
+    "xsetbv",
+    "wrpkru",
+    "vmcall",
+    "vmlaunch",
+    "vmresume",
+    "vmxoff",
+}
+
+# 32-bit general-purpose register names (used to flag partial/32-bit width ops in long mode).
+_X86_32BIT_REG_NAMES = {
+    "eax",
+    "ebx",
+    "ecx",
+    "edx",
+    "esi",
+    "edi",
+    "ebp",
+    "esp",
+    "eip",
+    *(f"r{n}d" for n in range(8, 16)),
+    "eflags",
+}
+
+
+def _base_mnemonic(mnemonic: str) -> str:
+    """Strip instruction prefixes Capstone renders as separate words (`bnd call`, `rep movs`)."""
+    low = mnemonic.lower().strip()
+    if " " in low:
+        return low.split()[-1]
+    return low
+
+
 def _is_unconditional_stop(mnemonic: str, arch: str) -> bool:
+    base = _base_mnemonic(mnemonic)
     if arch == "aarch64":
-        return mnemonic in _ARM64_UNCONDITIONAL_STOP or mnemonic.startswith("ret")
-    return mnemonic in _UNCONDITIONAL_STOP
+        return base in _ARM64_UNCONDITIONAL_STOP or base.startswith("ret")
+    return base in _UNCONDITIONAL_STOP
 
 
 # Instructions whose explicit operands do not fully describe memory effects.
@@ -250,6 +324,7 @@ def find_terminators(
     *,
     arch: str = "x86_64",
     endian: str = "little",
+    bits: int = 64,
 ) -> list[tuple[int, int, str]]:
     """Locate candidate terminator instructions: returns `[(addr, length, kind), ...]`."""
     if arch == "aarch64":
@@ -257,7 +332,7 @@ def find_terminators(
     out: list[tuple[int, int, str]] = []
     n = len(code)
     if "ret" in policy:
-        for opcode, tlen in ((0xC3, 1), (0xCB, 1), (0xC2, 3), (0xCA, 3)):
+        for opcode, tlen in ((0xC3, 1), (0xC2, 3)):
             pos = 0
             needle = bytes([opcode])
             while True:
@@ -268,6 +343,20 @@ def find_terminators(
                 if idx + tlen > n:
                     continue
                 out.append((base_vaddr + idx, tlen, "ret_imm" if tlen == 3 else "ret"))
+    if "retf" in policy:
+        # Far returns (retf/retf imm16) are classified separately so they are never
+        # mixed into near-`ret` results unless explicitly requested.
+        for opcode, tlen in ((0xCB, 1), (0xCA, 3)):
+            pos = 0
+            needle = bytes([opcode])
+            while True:
+                idx = code.find(needle, pos)
+                if idx < 0:
+                    break
+                pos = idx + 1
+                if idx + tlen > n:
+                    continue
+                out.append((base_vaddr + idx, tlen, "retf"))
     if "syscall" in policy:
         pos = 0
         needle = b"\x0f\x05"
@@ -278,7 +367,12 @@ def find_terminators(
             pos = idx + 1
             out.append((base_vaddr + idx, 2, "syscall"))
     if "jmp" in policy or "call" in policy:
+        # Decode every 0xFF byte with Capstone so register-indirect (`ff d0`),
+        # memory-indirect (`41 ff 14 df`, `ff 15 disp32`, `ff 25 disp32`) and
+        # all REX/SIB/displacement forms get their exact length.
+        md = make_disassembler(arch, bits, detail=False)
         pos = 0
+        seen_spans: set[tuple[int, int]] = set()
         while True:
             idx = code.find(b"\xff", pos)
             if idx < 0:
@@ -286,18 +380,33 @@ def find_terminators(
             pos = idx + 1
             if idx + 1 >= n:
                 break
-            modrm = code[idx + 1]
-            if (modrm & 0xC0) != 0xC0:
-                continue
-            reg = (modrm >> 3) & 0x7
-            kind = "jmp" if reg == 4 else ("call" if reg == 2 else None)
-            if kind is None or kind not in policy:
-                continue
-            # Bare form without REX prefix
-            out.append((base_vaddr + idx, 2, kind))
-            # Extended register form `41 ff e0` etc.: include a preceding REX byte
+            starts: list[int] = []
             if idx > 0 and code[idx - 1] in _REX_BYTES:
-                out.append((base_vaddr + idx - 1, 3, kind))
+                starts.append(idx - 1)
+            starts.append(idx)
+            for start in starts:
+                if start < 0 or start >= n:
+                    continue
+                window = code[start : min(n, start + 15)]
+                decoded = list(md.disasm_lite(window, base_vaddr + start, count=1))
+                if not decoded:
+                    continue
+                a, size, mn, op = decoded[0]
+                mn_l = mn.lower()
+                if mn_l not in ("call", "jmp") or mn_l not in policy:
+                    continue
+                ff_addr = base_vaddr + idx
+                if not (a <= ff_addr < a + size):
+                    continue
+                # Only indirect forms (FF /2 call, FF /4 jmp); direct call/jmp use E8/E9.
+                op_clean = str(op).strip().lower()
+                if op_clean.startswith("0x") or op_clean.startswith("-0x"):
+                    continue
+                span = (a, size)
+                if span in seen_spans:
+                    continue
+                seen_spans.add(span)
+                out.append((a, size, mn_l))
     out.sort(key=lambda t: (t[0], t[1], t[2]))
     return out
 
@@ -351,6 +460,8 @@ def _extract_semantics(
     set_regs: set[str] = set()
     last_write_kind: dict[str, str] = {}
     tags: set[str] = set()
+    has_privileged = False
+    uses_32bit = False
 
     # Reject sequences that could never reach the final terminator.
     for insn in insns[:-1]:
@@ -371,12 +482,22 @@ def _extract_semantics(
         except Exception:
             read_ids, write_ids = [], []
             unknown_effects = True
-        insn_read = {normalize_reg(insn.reg_name(r), arch) for r in read_ids}
-        insn_write = {normalize_reg(insn.reg_name(r), arch) for r in write_ids}
+        raw_read_names = [insn.reg_name(r) for r in read_ids]
+        raw_write_names = [insn.reg_name(r) for r in write_ids]
+        insn_read = {normalize_reg(name, arch) for name in raw_read_names}
+        insn_write = {normalize_reg(name, arch) for name in raw_write_names}
         insn_read -= _NON_GPR_REGS
         insn_write -= _NON_GPR_REGS
         regs_read |= insn_read
         regs_write |= insn_write
+        if arch == "x86_64" and any(
+            name in _X86_32BIT_REG_NAMES for name in raw_write_names
+        ):
+            uses_32bit = True
+        base_mn = _base_mnemonic(mnemonic)
+        if base_mn in _PRIVILEGED_MNEMONICS:
+            has_privileged = True
+            tags.add("privileged")
 
         # Memory access detection (skip LEA: it computes an address without touching memory).
         if mnemonic != "lea":
@@ -390,7 +511,6 @@ def _extract_semantics(
                     reads_memory = True
                 else:
                     unknown_effects = True
-        base_mn = mnemonic.split()[-1] if " " in mnemonic else mnemonic
         if base_mn in _AMBIGUOUS_MEMORY_MNEMONICS:
             if base_mn.startswith(("mov", "lods", "cmps", "scas")):
                 reads_memory = True
@@ -457,12 +577,12 @@ def _extract_semantics(
             stack_adjust = True
 
         if is_last:
-            if mnemonic in ("ret", "retf", "retfq") or (
+            if base_mn in ("ret", "retf", "retfq") or (
                 arch == "aarch64" and mnemonic.startswith("ret")
             ):
                 if arch == "aarch64":
                     tags.add("ret")
-                elif mnemonic == "ret":
+                elif base_mn == "ret":
                     imm = 0
                     if op_str:
                         parsed = _parse_imm(op_str)
@@ -472,24 +592,24 @@ def _extract_semantics(
                     tags.add("ret_imm" if imm else "ret")
                 else:
                     stack_unknown = True
-                    tags.add("ret")
-            elif mnemonic in ("syscall", "svc"):
+                    tags.add("retf")
+            elif base_mn in ("syscall", "svc"):
                 tags.add("syscall")
-            elif mnemonic in ("jmp", "call", "br", "blr"):
-                kind = "call" if mnemonic in ("call", "blr") else "jmp"
+            elif base_mn in ("jmp", "call", "br", "blr"):
+                kind = "call" if base_mn in ("call", "blr") else "jmp"
                 tags.add(kind)
                 if arch != "aarch64":
                     stack_unknown = True
-            elif mnemonic == "retn":
+            elif base_mn == "retn":
                 stack_delta = None if stack_delta is None else stack_delta + ptrsize
                 tags.add("ret")
         else:
-            if mnemonic in ("call", "bl", "blr") or _is_jcc(mnemonic, arch):
+            if base_mn in ("call", "bl", "blr") or _is_jcc(base_mn, arch):
                 has_branch = True
-            if mnemonic in ("syscall", "svc"):
+            if base_mn in ("syscall", "svc"):
                 tags.add("syscall")
 
-        if mnemonic in ("mov", "xchg") and sp_reg in insn_write:
+        if base_mn in ("mov", "xchg") and sp_reg in insn_write:
             stack_pivot = True
 
         for reg in sorted(insn_write):
@@ -535,6 +655,10 @@ def _extract_semantics(
             tags.add("ret_imm")
     elif terminator_type == "syscall":
         tags.add("syscall")
+    elif terminator_type == "retf":
+        tags.add("retf")
+    if uses_32bit:
+        tags.add("32bit_reg")
 
     return {
         "_rejected": False,
@@ -552,6 +676,8 @@ def _extract_semantics(
         "has_endbr64": has_endbr64,
         "tags": sorted(tags),
         "unknown_effects": unknown_effects,
+        "has_privileged": has_privileged,
+        "uses_32bit": uses_32bit,
     }
 
 
@@ -698,7 +824,9 @@ def scan_elf(
         return []
     segment_codes = [s.code_bytes(elf.raw) for s in exec_segments]
     segment_terms = [
-        find_terminators(code, seg.vaddr, policy, arch=elf.arch, endian=elf.endian)
+        find_terminators(
+            code, seg.vaddr, policy, arch=elf.arch, endian=elf.endian, bits=elf.bits
+        )
         for code, seg in zip(segment_codes, exec_segments, strict=True)
     ]
     terminator_total = sum(len(t) for t in segment_terms)

@@ -124,6 +124,7 @@ def test_asm_regex_and_pagination() -> None:
     # Exact template ignores a leading endbr64, so both encodings match.
     assert r["total_matched"] == 2
     assert {g["asm"] for g in r["gadgets"]} == {"pop rdi ; ret", "endbr64 ; pop rdi ; ret"}
+    assert all(g["terminator"] == "ret" for g in r["gadgets"])
 
     r_expanded = find_gadgets(None, path=str(FIXTURE_ELF), asm="pop rdi ; ret", unique=False)
     assert r_expanded["total_matched"] > r["total_matched"]
@@ -236,9 +237,10 @@ def test_constraint_funnel_and_hints() -> None:
     assert insns["stats"]["excluded_insns"] >= 1
     assert "instruction-count" in insns.get("hint", "")
 
-    sys_excluded = find_gadgets(None, path=str(FIXTURE_ELF), asm="syscall ; ret")
-    assert sys_excluded["total_matched"] == 0
-    assert sys_excluded["stats"]["excluded_syscall"] == 1
+    # asm explicitly mentioning syscall auto-enables allow_syscall.
+    sys_auto = find_gadgets(None, path=str(FIXTURE_ELF), asm="syscall ; ret")
+    assert sys_auto["total_matched"] == 1
+    assert sys_auto["query"]["constraints"]["allow_syscall"] is False
 
     sys_allowed = find_gadgets(
         None,
@@ -247,6 +249,62 @@ def test_constraint_funnel_and_hints() -> None:
         constraints={"allow_syscall": True},
     )
     assert sys_allowed["total_matched"] == 1
+
+    # Side syscall (not mentioned by asm/regex) is still excluded by default, and the
+    # hint explicitly points at constraints.allow_syscall=true.
+    syscall_entry = _entry(
+        asm="nop ; syscall ; ret",
+        bytes="900f05c3",
+        length=4,
+        depth=3,
+        tags=["ret", "syscall"],
+        stack_delta=8,
+    )
+    module = SimpleNamespace(name="m", base=None)
+    blocked_spec = query.build_spec(
+        preset=None,
+        asm=None,
+        regex="nop",
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    blocked_res = query.execute([syscall_entry], blocked_spec, module)
+    assert blocked_res["total_matched"] == 0
+    assert blocked_res["stats"]["excluded_syscall"] == 1
+    assert "allow_syscall=true" in blocked_res["hint"]
+
+    # A regex that mentions syscall auto-allows it too.
+    regex_spec = query.build_spec(
+        preset=None,
+        asm=None,
+        regex="syscall",
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    assert query.execute([syscall_entry], regex_spec, module)["total_matched"] == 1
+
+    # stack_delta={min,max} hint explains conservative exclusion of stack_delta=None gadgets.
+    stack_none = find_gadgets(
+        None,
+        path=str(FIXTURE_ELF),
+        asm="leave ; ret",
+        constraints={"stack_delta": {"min": 0, "max": 64}},
+    )
+    assert stack_none["total_matched"] == 0
+    assert stack_none["stats"]["excluded_stack"] == 1
+    assert "stack_delta=None" in stack_none["hint"]
 
 
 def test_build_spec_terminator_policies() -> None:
@@ -279,7 +337,25 @@ def test_build_spec_terminator_policies() -> None:
         detailed=False,
         verify=True,
     )
-    assert set(spec_any["policy"]) == {"ret", "syscall", "jmp", "call"}
+    assert set(spec_any["policy"]) == {"ret", "retf", "syscall", "jmp", "call"}
+    assert "retf" in spec_any["allowed_terminators"]
+
+    spec_retf = query.build_spec(
+        preset=None,
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="retf",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=True,
+    )
+    assert spec_retf["allowed_terminators"] == ["retf"]
+    assert "retf" in spec_retf["policy"]
+    assert "jmp" not in spec_retf["policy"] and "call" not in spec_retf["policy"]
 
     spec_csu = query.build_spec(
         preset="ret2csu",
@@ -296,6 +372,24 @@ def test_build_spec_terminator_policies() -> None:
     )
     assert "call" in spec_csu["policy"]
     assert "call" in spec_csu["allowed_terminators"]
+    # Classic 8-instruction pop chain requires auto-raising depth.
+    assert spec_csu["depth"] == 8
+    assert spec_csu["allowed_terminators"] == ["call", "ret"]
+
+    spec_csu_call = query.build_spec(
+        preset="ret2csu",
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="call",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=True,
+    )
+    assert spec_csu_call["allowed_terminators"] == ["call"]
 
 
 def test_ret2csu_preset_matching_and_custom_terminator_rows() -> None:
@@ -569,3 +663,329 @@ def test_builder_api_typed_results_and_iteration() -> None:
     wmem = idx.search(constraints={"semantic": "writes_memory"}, limit=10)
     assert wmem.total_matched >= 2
     assert all(g.writes_memory for g in wmem.gadgets)
+
+
+def test_memory_indirect_call_ret2csu_and_depth_auto_bump() -> None:
+    from agentic_pwndbg.server.gadgets.scanner import scan_code_blob
+
+    csu_call = bytes.fromhex("4c89f24c89ee4489e741ff14df")
+    csu_pop = bytes.fromhex("4883c4085b5d415c415d415e415fc3")
+    blob = csu_call + csu_pop
+    gadgets = scan_code_blob(blob, depth=8, policy=("ret", "syscall", "call"))
+
+    call_asm = "mov rdx, r14 ; mov rsi, r13 ; mov edi, r12d ; call qword ptr [r15 + rbx*8]"
+    call_g = next(g for g in gadgets if g["asm"] == call_asm and g["offsets"][0] == 0)
+    assert call_g["terminator"] == "call"
+    assert call_g["reads_memory"] is True
+    assert "call" in call_g["tags"]
+
+    module = SimpleNamespace(name="pwn", base=0x555555554000)
+    spec = query.build_spec(
+        preset="ret2csu",
+        asm=None,
+        regex=None,
+        depth=6,  # auto-raised to 8 for ret2csu
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=True,
+        verify=False,
+    )
+    assert spec["depth"] == 8
+    res = query.execute(gadgets, spec, module)
+    rows = res["rows"]
+    asms = [r["asm"] for r in rows]
+    assert any(a == call_asm and r["terminator"] == "call" for a, r in zip(asms, rows, strict=True))
+    pop_asm = "add rsp, 8 ; pop rbx ; pop rbp ; pop r12 ; pop r13 ; pop r14 ; pop r15 ; ret"
+    assert any(a == pop_asm and r["terminator"] == "ret" for a, r in zip(asms, rows, strict=True))
+    # Both csu roles match the preset directly.
+    assert query._preset_matches(call_g, "ret2csu") is True
+    pop_g = next(g for g in gadgets if g["asm"] == pop_asm)
+    assert query._preset_matches(pop_g, "ret2csu") is True
+
+    # The pop chain alone is matched too (no call gadget present).
+    pop_only = scan_code_blob(csu_pop, depth=8)
+    res_pop = query.execute(pop_only, spec, module)
+    assert res_pop["total_matched"] >= 1
+    assert any(r["asm"] == pop_asm for r in res_pop["rows"])
+
+
+def test_retf_separated_from_ret() -> None:
+    from agentic_pwndbg.server.gadgets.scanner import scan_code_blob
+
+    assert scan_code_blob(bytes.fromhex("5fcb")) == []
+    gadgets = scan_code_blob(bytes.fromhex("5fc35fcb"), policy=("ret", "retf"))
+    retf_g = next(g for g in gadgets if g["asm"] == "pop rdi ; retf")
+    assert retf_g["terminator"] == "retf"
+    assert "retf" in retf_g["tags"]
+    assert "ret" not in retf_g["tags"]
+    assert retf_g["stack_delta"] is None
+
+    module = SimpleNamespace(name="m", base=None)
+    for term, min_expected in (("ret", 0), ("retf", 1)):
+        spec = query.build_spec(
+            preset=None,
+            asm=None,
+            regex=None,
+            depth=6,
+            terminator=term,
+            constraints=None,
+            unique=True,
+            limit=10,
+            offset=0,
+            detailed=False,
+            verify=False,
+        )
+        res = query.execute(gadgets, spec, module)
+        assert res["total_matched"] >= min_expected, term
+        if term == "ret":
+            assert all(r["terminator"] != "retf" for r in res["rows"])
+        else:
+            assert all(r["terminator"] == "retf" for r in res["rows"])
+
+    spec_any = query.build_spec(
+        preset=None,
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="any",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=True,
+        verify=False,
+    )
+    res_any = query.execute(gadgets, spec_any, module)
+    assert any("retf" in r["tags"] for r in res_any["rows"])
+    # retf ranks after near-ret gadgets under terminator='any'.
+    assert res_any["rows"][0]["terminator"] != "retf"
+    retf_positions = [i for i, r in enumerate(res_any["rows"]) if r["terminator"] == "retf"]
+    ret_positions = [i for i, r in enumerate(res_any["rows"]) if r["terminator"] == "ret"]
+    assert retf_positions and min(retf_positions) > max(ret_positions)
+
+
+def test_cleanliness_ranking_and_syscall_preset_noise() -> None:
+    from agentic_pwndbg.server.gadgets.scanner import scan_code_blob
+
+    module = SimpleNamespace(name="m", base=None)
+
+    # pop rdi ; ret (clean) vs out dx,eax ; pop rdi ; ret (privileged) vs pop rdi ; leave ; ret (pivot)
+    blob = bytes.fromhex("ef" + "5fc3" + "5fc9c3" + "5fc3")
+    gadgets = scan_code_blob(blob, depth=6)
+    spec = query.build_spec(
+        preset="pop_rdi",
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=True,
+        verify=False,
+    )
+    res = query.execute(gadgets, spec, module)
+    assert res["rows"][0]["asm"] == "pop rdi ; ret"
+    privilege_rows = [r for r in res["rows"] if r["has_privileged"]]
+    assert privilege_rows and privilege_rows[-1]["asm"].startswith("out ")
+    pivot_rows = [r for r in res["rows"] if "stack_pivot" in r["tags"]]
+    assert pivot_rows and pivot_rows[-1]["asm"] == "pop rdi ; leave ; ret"
+
+    # syscall preset puts `syscall ; ret` / bare `syscall` before prefixed noise.
+    sc_blob = bytes.fromhex("900f05c3" + "0f05c3" + "0f05" + "660fafc00f05c3")
+    sc_gadgets = scan_code_blob(sc_blob, depth=6)
+    spec_sc = query.build_spec(
+        preset="syscall",
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    sc_res = query.execute(sc_gadgets, spec_sc, module)
+    sc_asms = [r["asm"] for r in sc_res["rows"]]
+    # preset='syscall' now keeps only clean entry gadgets: syscall first (after optional
+    # endbr) and a single syscall; prefixed and multi-syscall noise is filtered out.
+    assert sc_asms == ["syscall ; ret", "syscall"]
+
+    # Prefixed / noise variants remain reachable via terminator='syscall' without preset.
+    spec_raw_sc = query.build_spec(
+        preset=None,
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="syscall",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    raw_sc = query.execute(sc_gadgets, spec_raw_sc, module)
+    raw_asms = [r["asm"] for r in raw_sc["rows"]]
+    assert any(a.startswith("imul ") for a in raw_asms)
+    assert any(a.startswith("nop ") for a in raw_asms)
+
+    # A gadget with a second syscall in its suffix is not a clean entry gadget.
+    multi = _entry(
+        asm="syscall ; imul ax, ax ; syscall ; ret",
+        bytes="0f05660fafc00f05c3",
+        length=9,
+        depth=4,
+        tags=["ret", "syscall"],
+        stack_delta=8,
+    )
+    assert query._preset_matches(multi, "syscall") is False
+    entry_gadget = _entry(
+        asm="syscall ; ret", bytes="0f05c3", length=3, depth=2, tags=["ret", "syscall"], stack_delta=8
+    )
+    assert query._preset_matches(entry_gadget, "syscall") is True
+    endbr_sys = _entry(
+        asm="endbr64 ; syscall ; ret",
+        bytes="f30f1efa0f05c3",
+        length=7,
+        depth=3,
+        tags=["endbr64", "ret", "syscall"],
+        stack_delta=8,
+        has_endbr64=True,
+    )
+    assert query._preset_matches(endbr_sys, "syscall") is True
+    prefixed = _entry(
+        asm="nop ; syscall ; ret",
+        bytes="900f05c3",
+        length=4,
+        depth=3,
+        tags=["ret", "syscall"],
+        stack_delta=8,
+    )
+    assert query._preset_matches(prefixed, "syscall") is False
+
+    # No-match hint for syscall preset explains the entry-only rule + escape hatch.
+    empty_spec = query.build_spec(
+        preset="syscall",
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    empty_res = query.execute([prefixed], empty_spec, module)
+    assert empty_res["total_matched"] == 0
+    assert "entry instruction" in empty_res["hint"]
+    assert "terminator='syscall'" in empty_res["hint"]
+
+    # pivot preset prefers full 64-bit pivots over 32-bit `xchg esp, eax`.
+    pivot_blob = bytes.fromhex("94c3" + "c9c3" + "5cc3" + "4894c3")
+    pivot_gadgets = scan_code_blob(pivot_blob, depth=6)
+    spec_p = query.build_spec(
+        preset="pivot",
+        asm=None,
+        regex=None,
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=True,
+        verify=False,
+    )
+    p_rows = query.execute(pivot_gadgets, spec_p, module)["rows"]
+    assert p_rows[0]["asm"] != "xchg esp, eax ; ret"
+    xchg32_idx = next(i for i, r in enumerate(p_rows) if r["asm"] == "xchg esp, eax ; ret")
+    assert xchg32_idx == len(p_rows) - 1
+    assert p_rows[xchg32_idx]["uses_32bit"] is True
+
+
+def test_module_path_precedence_and_syscall_hint_escape_hatch() -> None:
+    from agentic_pwndbg.server.gadgets import resolver
+
+    # Static mode (no session): path is scanned; a differing module string is a label hint + warning.
+    warnings: list[str] = []
+    info = resolver.resolve_module(
+        session=None,
+        module="mylabel",
+        path=str(FIXTURE_ELF),
+        warnings=warnings,
+    )
+    assert info.source == "file"
+    assert any("without session_id" in w and "scanning path" in w for w in warnings)
+
+    # Session mode with both module and path: module wins and a warning explains path is ignored.
+    class _FakeSession:
+        def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            return {
+                "target_binary": "/tmp/target",
+                "bases": {"pie": hex(0x555555554000)},
+                "modules": [
+                    {
+                        "path": str(FIXTURE_ELF.resolve()),
+                        "base": 0x555555554000,
+                        "mappings": [{"start": 0x555555554000, "end": 0x555555555000, "offset": 0}],
+                    }
+                ],
+            }
+
+    warnings = []
+    info = resolver.resolve_module(
+        session=_FakeSession(),
+        module="gadget_blob",
+        path="/nonexistent/ignored.so",
+        warnings=warnings,
+    )
+    assert info.source == "session"
+    assert any("module takes precedence" in w and "path is ignored" in w for w in warnings)
+
+    # preset='syscall' zero-result hints always include the entry-rule/escape-hatch note,
+    # even when another filter (avoid_bytes) is the largest filter.
+    blocked = find_gadgets(
+        None,
+        path=str(FIXTURE_ELF),
+        preset="syscall",
+        constraints={"avoid_bytes": ["0x0f"]},
+    )
+    assert blocked["total_matched"] == 0
+    assert blocked["stats"]["excluded_bad_bytes"] > 0
+    hint = blocked["hint"]
+    assert "bad_bytes" in hint
+    assert "entry instruction is syscall/svc" in hint
+    assert "terminator='syscall'" in hint
+
+
+def test_no_branches_excludes_intermediate_prefixed_call() -> None:
+    from agentic_pwndbg.server.gadgets.scanner import scan_code_blob
+
+    gadgets = scan_code_blob(bytes.fromhex("f2ffd05fc3"))
+    module = SimpleNamespace(name="m", base=None)
+    spec = query.build_spec(
+        preset=None,
+        asm=None,
+        regex="bnd call",
+        depth=6,
+        terminator="ret",
+        constraints=None,
+        unique=True,
+        limit=10,
+        offset=0,
+        detailed=False,
+        verify=False,
+    )
+    res = query.execute(gadgets, spec, module)
+    assert res["total_matched"] == 0
+    assert res["stats"]["excluded_branch"] >= 1
+    assert "branch=" in res["hint"]

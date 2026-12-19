@@ -83,17 +83,6 @@ async def test_mcp_stdio_end_to_end() -> None:
 
             fg_tool = next(t for t in tools.tools if t.name == "find_gadgets")
             fg_desc = fg_tool.description or ""
-            for token in (
-                "preset",
-                "avoid_bytes",
-                "must_not_clobber",
-                "stack_delta",
-                "semantic",
-                "verify",
-                "module",
-                "one_gadget",
-            ):
-                assert token in fg_desc
             schema = getattr(fg_tool, "input_schema", None) or {}
             props = schema.get("properties") or {}
             assert {
@@ -108,6 +97,46 @@ async def test_mcp_stdio_end_to_end() -> None:
                 "verify",
                 "semantic_timeout_ms",
             }.issubset(props)
+            # Concise but sectioned main description; details live in per-property descriptions.
+            assert 2000 <= len(fg_desc) <= 2500
+            for section in (
+                "MODULE RESOLUTION",
+                "MATCHING",
+                "TERMINATORS",
+                "CONSTRAINTS & RANKING",
+                "OUTPUT",
+            ):
+                assert section in fg_desc
+            assert "\n\n" in fg_desc
+            # Every schema property must carry its own description.
+            for prop_name, prop_schema in props.items():
+                assert isinstance(prop_schema.get("description"), str) and prop_schema["description"].strip(), (
+                    f"missing property description for {prop_name}"
+                )
+            all_text = fg_desc + "\n" + "\n".join(str(p.get("description", "")) for p in props.values())
+            for token in (
+                "preset",
+                "avoid_bytes",
+                "must_not_clobber",
+                "stack_delta",
+                "semantic",
+                "verify",
+                "module",
+                "one_gadget",
+                "retf",
+                "ret2csu",
+                "indirect",
+                "intermediate jcc/jmp/call",
+                "pre-constraint/pre-uniqueness",
+            ):
+                assert token in all_text, token
+            # Contradiction fix: indirect call/jmp included for call/jmp/any, excluded from ret/syscall.
+            assert "included only when terminator is 'call', 'jmp', or 'any'" in fg_desc
+            assert "included only when terminator is 'call', 'jmp', or 'any'" in props["terminator"]["description"]
+            assert "excluded from default 'ret' and 'syscall'" in props["terminator"]["description"]
+            # module vs path precedence is documented.
+            assert "`module` wins" in fg_desc
+            assert "takes precedence" in props["path"]["description"]
             ds_tool = next(t for t in tools.tools if t.name == "debug_start")
             ds_props = (getattr(ds_tool, "input_schema", None) or {}).get("properties") or {}
             assert "prebuild_gadget_index" in ds_props
@@ -291,3 +320,19 @@ def test_http_app_builds_with_and_without_token(monkeypatch: pytest.MonkeyPatch)
     finally:
         mgr2.close_all()
 
+
+
+def test_format_exception_strips_ansi_from_gdb_logs() -> None:
+    from agentic_pwndbg.server.mcp_server import _format_exception
+
+    class _FakeSess:
+        def recent_gdb_logs(self, limit: int = 20) -> list[str]:
+            return ["\x1b[31merr\x1b[0m line", "plain"]
+
+    class _FakeMgr:
+        def get_session(self, session_id: str) -> _FakeSess:
+            return _FakeSess()
+
+    out = _format_exception("stage", ValueError("bad"), _FakeMgr(), session_id="x")  # type: ignore[arg-type]
+    assert out["ok"] is False
+    assert out["error"]["gdb_log_tail"] == ["err line", "plain"]

@@ -325,6 +325,11 @@ def resolve_module(
 
     if session is None:
         if path_token:
+            if module_token and module_token != path_token:
+                warnings.append(
+                    f"both module={module_token!r} and path={path_token!r} provided without "
+                    "session_id; scanning path and using module only as a label hint."
+                )
             return _module_from_file(path_token, warnings=warnings, session=None, module_token=module_token)
         if module_token and Path(module_token).expanduser().is_file():
             return _module_from_file(module_token, warnings=warnings, session=None, module_token=module_token)
@@ -333,7 +338,13 @@ def resolve_module(
             "or path='/path/to/elf'."
         )
 
-    # Session mode: when an explicit path is given, scan that file (attach base if mapped).
+    # Session mode: `module` takes precedence; an explicit `path` is only used when
+    # `module` is omitted (scan that file, attaching the session base if mapped).
+    if module_token and path_token:
+        warnings.append(
+            f"both module={module_token!r} and path={path_token!r} provided with session_id; "
+            "module takes precedence and path is ignored."
+        )
     if path_token and not module_token:
         return _module_from_file(path_token, warnings=warnings, session=session, module_token=None)
 

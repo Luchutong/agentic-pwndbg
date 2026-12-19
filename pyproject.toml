@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "agentic-pwndbg"
-version = "0.4.0"
+version = "0.4.3"
 description = "Agent-first GDB & pwndbg MCP server with structured in-process bridge"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -13,6 +13,7 @@ authors = [{ name = "Luchutong", email = "luchutong@tju.edu.cn" }]
 dependencies = [
     "capstone>=5.0.1,<7",
     "mcp>=2.0.0",
+    "pydantic>=2.0.0",
     "uvicorn>=0.30.0",
 ]
 

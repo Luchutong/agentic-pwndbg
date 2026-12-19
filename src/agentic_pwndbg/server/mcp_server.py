@@ -8,10 +8,12 @@ in a uniform structured error envelope so clients never receive opaque tool cras
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Callable
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
+from pydantic import Field
 
 from agentic_pwndbg import __version__, protocol
 from agentic_pwndbg.server import elf_inspect
@@ -29,6 +31,13 @@ Prefer high-density workflows to minimize turns and token usage:
 6. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, and auto-infers untyped global pointer arrays like `notebook[0]`.
 7. `find_gadgets` performs structured ROP gadget search over the session's loaded libc/pie/ld (or a static `path`; x86_64/x86/aarch64), with semantic presets (`pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory access, clobbers, `stack_delta`, opt-in bounded `semantic` expression), module-relative offsets and live byte verification. Prefer it over manually grepping opcode bytes with `inspect_memory(mode='search')` or shelling out to ROPgadget. Pass `debug_start(..., prebuild_gadget_index=true)` to warm the gadget cache in the background.
 """
+
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 def _format_exception(
@@ -59,7 +68,7 @@ def _format_exception(
     if session_id:
         try:
             sess = mgr.get_session(session_id)
-            gdb_logs = sess.recent_gdb_logs(10)
+            gdb_logs = [_strip_ansi(str(line)) for line in sess.recent_gdb_logs(10)]
         except Exception:
             pass
 
@@ -702,78 +711,24 @@ def create_mcp_server(
 
     @mcp.tool(
         name="find_gadgets",
-        description=(
-            "Structured ROP gadget search over an ELF module's executable segments (static Capstone scan for x86_64/x86/aarch64 + "
-            "optional live-session module resolution and runtime byte verification). Does NOT construct ROP "
-            "chains, find one_gadget candidates, or generate exploits. "
-            "Module selection: with `session_id`, pass `module` = 'libc', 'pie'/'binary'/'exe' (target executable), "
-            "'ld'/'loader', an address ('0x7ffff7dd0000') to reverse-lookup its module, a path substring/basename, "
-            "or `path`; `libc` always means the actual libc loaded in the session (never system libc or ld.so). "
-            "Without `session_id`, pass `path='/path/to/elf'` for static scanning (offsets only, no `addr`/verify). "
-            "Offsets are module-relative ELF vaddrs; `addr = base + offset` and `id` ('module+0xoffset') can be "
-            "passed directly to `debug_breakpoints`, `inspect_memory`, or `eval_batch`. "
-            "Matching: `preset` is a semantic template, not a fixed address: 'pop_rdi'/'pop_rsi'/'pop_rdx'/'pop_rax'/"
-            "'pop_rcx'/'pop_rbp' require the target register's final write to be `pop <reg>` ending in ret without "
-            "branches (extra pops allowed, e.g. `pop rsi ; pop r15 ; ret`); 'leave_ret'; 'syscall' matches `syscall` "
-            "or `syscall ; ret`; 'pivot' matches stack pivots (`leave;ret`, `pop rsp`, `mov/xchg rsp,...`); "
-            "'write_mem' matches memory-write gadgets; 'ret2csu' matches the libc_csu_init call patterns. "
-            "`asm` matches normalized Intel syntax ('pop rdi ; ret', lowercase, ' ; ' separators, leading "
-            "`endbr64 ; ` ignored unless included); `regex` searches normalized asm; preset/asm/regex combine with AND. "
-            "`terminator` selects gadget endings: 'ret' (default; ret/ret_imm), 'syscall', 'jmp', 'call', or 'any'; "
-            "indirect jmp/call (JOP) are only scanned when explicitly requested. "
-            "`constraints` (all optional): `avoid_bytes` list of hex byte strings (e.g. ['0x0a','0x00']) matched "
-            "against the gadget's raw code bytes; `min_insns`/`max_insns` (defaults 1/depth); `no_branches` (default "
-            "true, excludes intermediate jcc/call); `reads_memory`/`writes_memory` booleans (false = forbid that "
-            "memory access, true = require it; conservative on unknown effects); `must_not_clobber` list of registers; "
-            "`stack_delta` {min,max} including the ret pop (`pop rdi ; ret` = 16); `require_endbr64` (default false); "
-            "`allow_syscall` (default false, excludes gadgets containing side `syscall` unless syscall preset/"
-            "terminator is selected); `semantic` (opt-in safe boolean expression over gadget fields, e.g. "
-            "\"'rdi' in regs_write and not writes_memory\" — allowed fields: asm, bytes, depth, length, "
-            "stack_delta, reads_memory, writes_memory, regs_read, regs_write, tags, has_branch, has_endbr64, "
-            "unknown_effects, terminator, offset; no calls/attributes/subscripts; bounded by "
-            "`semantic_timeout_ms`, default 250ms). Undeterminable effects are flagged `unknown_effects` and treated conservatively. "
-            "Returns compact rows (`id`, `module`, `offset`, `addr`, `asm`, `bytes`, `stack_delta`, `tags`, "
-            "`verified`) plus `total_matched`, `returned`, `has_more`, `stats` (candidate/excluded counts), optional "
-            "`hint` when filters eliminate everything, and `warnings`. `detailed=true` adds `length`, `depth`, "
-            "`terminator`, `reads_memory`, `writes_memory`, `regs_read`, `regs_write`, `has_branch`, `has_endbr64`, "
-            "`unknown_effects`, `also_at_count`, `also_at` (up to 5 duplicate offsets). `unique=true` (default) groups "
-            "identical gadget bytes across offsets into one row; `unique=false` expands each offset. `offset`/`limit` "
-            "paginate (limit max 100). With `session_id` and `verify=true` (default), bytes at base+offset are compared "
-            "with process memory; mismatches are filtered out and reported in `warnings`. The index is cached under "
-            "~/.cache/agentic-pwndbg/gadgets (override with AGENTIC_PWNDBG_CACHE_DIR); the first depth-6 scan of a large "
-            "libc takes a few seconds. Example: find_gadgets(session_id='...', module='libc', preset='pop_rdi', "
-            "constraints={'avoid_bytes': ['0x0a', '0x00'], 'no_branches': true}, limit=5)."
-        ),
+        description="Search ROP gadgets in an ELF module (x86_64/x86/aarch64) via Capstone terminator-driven scan. Find/verify only — no ROP chain building, one_gadget search, or exploit generation.\n\nMODULE RESOLUTION\nWith `session_id`, `module` resolves live mappings: 'libc' (session's loaded libc, never host libc/ld.so), 'pie'/'binary'/'exe', 'ld'/'loader', '0x<addr>' reverse lookup, or path substring. Without `module`, `path` scans that file and attaches the mapped base. Without `session_id`, use `path` for a static scan (offsets only, no addr/verify). With a session and both `module` and `path`, `module` wins (warning). `id` ('module+0xoffset') and `addr` (base+offset) feed debug_breakpoints/inspect_memory/eval_batch directly.\n\nMATCHING\n`preset` is a semantic template: pop_* (target reg's final write is `pop <reg>`, ret ending, no intermediate branch), leave_ret, syscall (clean entry only: syscall/svc first after optional endbr64/bti and only once, e.g. `syscall`, `syscall ; ret`, or `syscall ; <non-syscall suffix> ; ret`; memory/privileged/32-bit suffixes rank lower; prefixed forms need terminator='syscall' without preset or regex/asm), pivot, write_mem, ret2csu (pop chain + setup call gadget, effective depth 8). `asm` (normalized Intel syntax) and `regex` combine with preset via AND.\n\nTERMINATORS\n'ret' (default; near ret/ret_imm only, retf excluded), 'retf', 'syscall', 'jmp', 'call', 'any' (all incl. retf). Indirect register/memory call/jmp terminators (e.g. `call qword ptr [r15+rbx*8]`) are included only when terminator is 'call', 'jmp', or 'any'; excluded from default 'ret' and 'syscall' scans.\n\nCONSTRAINTS & RANKING\nSee `constraints` schema. Cleanliness-first order: near ret before ret_imm/retf; no privileged instructions, memory access, unknown effects, intermediate branch, stack pivot (unless preset='pivot'), or 32-bit partial-register ops; then lower depth/stack_delta/offset.\n\nOUTPUT\nRows: id, module, offset, addr, asm, bytes, terminator, stack_delta, tags, verified (addr omitted in static scans). `stats` = funnel counts (`matched_before_constraints` is pre-constraint/pre-uniqueness raw count). 0 results returns `hint` with the largest filter and escape hatches. verify=true compares base+offset bytes with process memory. Cache: ~/.cache/agentic-pwndbg/gadgets. Full field table & example: README."
     )
     async def find_gadgets(
-        session_id: str | None = None,
-        module: str | None = None,
-        path: str | None = None,
-        preset: Literal[
-            "pop_rdi",
-            "pop_rsi",
-            "pop_rdx",
-            "pop_rax",
-            "pop_rcx",
-            "pop_rbp",
-            "leave_ret",
-            "syscall",
-            "pivot",
-            "write_mem",
-            "ret2csu",
-        ]
-        | None = None,
-        asm: str | None = None,
-        regex: str | None = None,
-        depth: int = 6,
-        terminator: Literal["ret", "syscall", "jmp", "call", "any"] = "ret",
-        constraints: dict[str, Any] | None = None,
-        unique: bool = True,
-        limit: int = 10,
-        offset: int = 0,
-        detailed: bool = False,
-        verify: bool = True,
-        semantic_timeout_ms: int = 250,
+        session_id: Annotated[str | None, Field(description='Debug session id. With it, `module` resolves live mappings and `verify` checks process memory; without it use `path` for static scans.')] = None,
+        module: Annotated[str | None, Field(description="Module selector in a session: 'libc' | 'pie'/'binary'/'exe' | 'ld'/'loader' | '0x<addr>' reverse lookup | path substring/basename. `libc` never falls back to host libc or ld.so.")] = None,
+        path: Annotated[str | None, Field(description='ELF file path. With session_id and no `module`: scan that file and attach the mapped base. Without session_id: static scan (offsets only). If `module` is also set in a session, `module` takes precedence (warning).')] = None,
+        preset: Annotated[Literal["pop_rdi", "pop_rsi", "pop_rdx", "pop_rax", "pop_rcx", "pop_rbp", "leave_ret", "syscall", "pivot", "write_mem", "ret2csu"] | None, Field(description="Semantic template: pop_rdi/pop_rsi/pop_rdx/pop_rax/pop_rcx/pop_rbp (final write to target reg is `pop <reg>`, ret ending, no intermediate branch), leave_ret, syscall (syscall/svc first after optional endbr64/bti and only once; suffixes with memory/privileged/32-bit ops rank lower; prefixed forms need terminator='syscall' without preset or regex/asm), pivot, write_mem, ret2csu (pop chain + indirect call setup gadget; effective depth auto-raised to 8).")] = None,
+        asm: Annotated[str | None, Field(description="Normalized Intel asm template, lowercase with ' ; ' separators, e.g. 'pop rdi ; ret'. Leading `endbr64 ; ` is ignored unless included.")] = None,
+        regex: Annotated[str | None, Field(description='Regex searched against normalized asm (case-insensitive, max 256 chars).')] = None,
+        depth: Annotated[int, Field(description='Max instructions per gadget (1-10). ret2csu auto-raises effective depth to 8.')] = 6,
+        terminator: Annotated[Literal["ret", "retf", "syscall", "jmp", "call", "any"], Field(description="'ret' (default; near ret/ret_imm only, excludes retf), 'retf', 'syscall', 'jmp', 'call', or 'any' (all kinds incl. retf). Indirect register/memory call/jmp terminators (e.g. `call qword ptr [r15+rbx*8]`) are included only when terminator is 'call', 'jmp', or 'any'; excluded from default 'ret' and 'syscall' scans.")] = "ret",
+        constraints: Annotated[dict[str, Any] | None, Field(description="Optional filters: avoid_bytes (hex byte strings matched against raw gadget bytes), min_insns, max_insns (defaults 1/depth), no_branches (default true; excludes intermediate jcc/jmp/call), reads_memory/writes_memory (false=forbid, true=require; conservative on unknown_effects), must_not_clobber (register list), stack_delta {min,max} (includes ret pop; `pop rdi ; ret` = 16), require_endbr64, allow_syscall (auto-enabled for preset='syscall', terminator='syscall'/'any', or asm/regex mentioning syscall), semantic (safe boolean expression over asm/bytes/depth/length/stack_delta/reads_memory/writes_memory/regs_read/regs_write/tags/has_branch/has_endbr64/unknown_effects/has_privileged/uses_32bit/terminator/offset; no calls/attributes/subscripts).")] = None,
+        unique: Annotated[bool, Field(description='true groups identical gadget bytes across offsets into one row; false expands every offset.')] = True,
+        limit: Annotated[int, Field(description='Page size (1-100).')] = 10,
+        offset: Annotated[int, Field(description='Pagination start index into matched items.')] = 0,
+        detailed: Annotated[bool, Field(description='Include extended fields: length, depth, reads_memory, writes_memory, regs_read, regs_write, has_branch, has_endbr64, unknown_effects, has_privileged, uses_32bit, also_at_count, also_at.')] = False,
+        verify: Annotated[bool, Field(description='With session_id, compare scanned bytes with process memory at base+offset; mismatches are filtered and reported in warnings.')] = True,
+        semantic_timeout_ms: Annotated[int, Field(description='Wall-clock budget for constraints.semantic in ms (10-5000, default 250).')] = 250,
     ) -> dict[str, Any]:
         return await _run_tool(
             "find_gadgets",
