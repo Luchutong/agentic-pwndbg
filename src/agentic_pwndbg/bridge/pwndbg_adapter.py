@@ -587,6 +587,63 @@ def _heap_chunk_at(allocator: Any, addr: int) -> dict[str, Any]:
     return {"supported": True, "chunk": info}
 
 
+def get_libc_info() -> dict[str, Any]:
+    """Return structured info about the loaded libc (path, version, base, key symbols)."""
+    mappings = get_vmmap()
+    bases = get_bases(mappings)
+    libc_base = bases.get("libc")
+    libc_path = None
+    for m in mappings:
+        obj = m.get("objfile") or ""
+        name = obj.rsplit("/", 1)[-1]
+        if name.startswith(("libc.so", "libc-")):
+            libc_path = obj
+            break
+
+    version = None
+    if HAS_PWNDBG and pwndbg_libc is not None:
+        try:
+            v = pwndbg_libc.version()
+            if v:
+                version = ".".join(str(x) for x in v)
+        except Exception:
+            pass
+
+    symbols: dict[str, Any] = {}
+    if fb.is_process_alive():
+        for sym in ("puts", "printf", "system", "read", "write", "malloc", "free", "execve", "exit"):
+            try:
+                val = gdb.parse_and_eval(f"&{sym}")
+                addr = int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
+                entry: dict[str, Any] = {"addr": hex(addr)}
+                if libc_base is not None and addr >= libc_base:
+                    entry["offset"] = hex(addr - libc_base)
+                symbols[sym] = entry
+            except Exception:
+                continue
+
+        # Locate "/bin/sh" string in libc if mapped
+        if libc_base is not None:
+            try:
+                sh_res = search_memory(b"/bin/sh\x00", mapping_filter="libc", limit=1)
+                if sh_res.get("hits"):
+                    hit_addr = int(sh_res["hits"][0]["addr"], 16)
+                    symbols["/bin/sh"] = {
+                        "addr": hex(hit_addr),
+                        "offset": hex(hit_addr - libc_base),
+                    }
+            except Exception:
+                pass
+
+    return {
+        "loaded": libc_base is not None,
+        "path": libc_path,
+        "version": version,
+        "base": hex(libc_base) if libc_base is not None else None,
+        "symbols": symbols,
+    }
+
+
 def detect_stdin_block_hint() -> str | None:
     """Detect whether the stopped inferior is likely blocked waiting on stdin (fd 0)."""
     if not fb.is_process_alive():

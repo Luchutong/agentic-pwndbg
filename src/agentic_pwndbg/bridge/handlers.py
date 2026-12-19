@@ -39,12 +39,29 @@ class BridgeState:
         self.exited: bool = False
         self.exit_code: int | None = None
         self.session_mode: str = "launch"
+        self.target_binary: str | None = None
+        self.symbol_files_loaded: set[str] = set()
+        self.exec_detected: bool = False
         self.shutdown_requested: bool = False
         self._install_event_hooks()
 
     def _install_event_hooks(self) -> None:
         gdb.events.stop.connect(self._on_stop)
         gdb.events.exited.connect(self._on_exited)
+        try:
+            gdb.events.new_objfile.connect(self._on_new_objfile)
+        except Exception:
+            pass
+
+    def _on_new_objfile(self, event: Any) -> None:
+        try:
+            obj = getattr(event, "new_objfile", None)
+            fname = getattr(obj, "filename", None) if obj else None
+            if fname and fname in ("/bin/sh", "/usr/bin/dash", "/bin/bash", "/usr/bin/bash"):
+                self.exec_detected = True
+                self.delta.reset()
+        except Exception:
+            pass
 
     def _on_stop(self, event: Any) -> None:
         self.exited = False
@@ -57,6 +74,9 @@ class BridgeState:
             info = {"stop_reason": "signal", "signal": sig}
         else:
             info = {"stop_reason": "step_or_stop"}
+        if self.exec_detected:
+            info["exec_transition"] = True
+            self.exec_detected = False
         self.last_stop_event = info
         self.stop_event.set()
 
@@ -169,6 +189,7 @@ class BridgeDispatcher:
             protocol.METHOD_PING: self.handle_ping,
             protocol.METHOD_INIT_TARGET: self.handle_init_target,
             protocol.METHOD_RUN: self.handle_run,
+            protocol.METHOD_RESTART: self.handle_restart,
             protocol.METHOD_BREAKPOINTS: self.handle_breakpoints,
             protocol.METHOD_TRACE: self.handle_trace,
             protocol.METHOD_CHECKPOINT: self.handle_checkpoint,
@@ -229,6 +250,8 @@ class BridgeDispatcher:
     def handle_init_target(self, params: dict[str, Any]) -> dict[str, Any]:
         mode = str(params.get("mode") or "launch")
         binary = params.get("binary")
+        target_binary = params.get("target_binary")
+        symbol_files = params.get("symbol_files") or []
         args = params.get("args") or []
         env = params.get("env") or {}
         cwd = params.get("cwd")
@@ -243,6 +266,9 @@ class BridgeDispatcher:
         pwn.disable_pwndbg_noise()
         self.state.delta.reset()
         self.state.session_mode = mode
+        self.state.target_binary = os.path.realpath(str(target_binary)) if target_binary else None
+        self.state.symbol_files_loaded.clear()
+        self.state.exec_detected = False
 
         if cwd:
             cwd_str = str(cwd)
@@ -296,12 +322,52 @@ class BridgeDispatcher:
         elif mode != "launch":
             raise ValueError(f"Unsupported init mode: {mode!r}")
 
+        for sf in symbol_files:
+            try:
+                gdb_sf = str(sf).replace("\\", "\\\\").replace(" ", "\\ ")
+                gdb.execute(f"add-symbol-file {gdb_sf}", to_string=True)
+                self.state.symbol_files_loaded.add(os.path.realpath(str(sf)))
+            except Exception:
+                pass
+
         profile = pwn.get_binary_profile()
         return {
             "mode": mode,
             "profile": profile,
             "inferior_pid": fb.get_inferior_pid(),
         }
+
+    def _maybe_load_target_symbols(self, mappings: list[dict[str, Any]]) -> None:
+        """When launched via a dynamic loader, auto-load symbols for `target_binary` once mapped."""
+        target = self.state.target_binary
+        if not target or target in self.state.symbol_files_loaded:
+            return
+        if not os.path.isfile(target):
+            return
+        progspace = gdb.current_progspace()
+        loaded_file = os.path.realpath(progspace.filename) if progspace and progspace.filename else ""
+        if loaded_file == target:
+            self.state.symbol_files_loaded.add(target)
+            return
+        target_name = os.path.basename(target)
+        base_addr: int | None = None
+        for m in mappings:
+            obj = m.get("objfile") or ""
+            if not obj:
+                continue
+            if os.path.realpath(obj) == target or os.path.basename(obj) == target_name:
+                base_addr = int(m["base"])
+                break
+        if base_addr is None:
+            return
+        try:
+            gdb_target = target.replace("\\", "\\\\").replace(" ", "\\ ")
+            # For PIE/DYN executables `-o <base>` relocates symbols; for non-PIE ET_EXEC `-o 0` keeps static addrs
+            cmd = f"add-symbol-file {gdb_target} -o {hex(base_addr)}" if base_addr > 0x40000000 else f"add-symbol-file {gdb_target}"
+            gdb.execute(cmd, to_string=True)
+            self.state.symbol_files_loaded.add(target)
+        except Exception:
+            pass
 
     def _build_snapshot(
         self,
@@ -316,6 +382,7 @@ class BridgeDispatcher:
     ) -> dict[str, Any]:
         alive = fb.is_process_alive()
         stop_info = dict(self.state.last_stop_event)
+        warnings: list[str] = []
         out: dict[str, Any] = {
             "alive": alive,
             "inferior_pid": fb.get_inferior_pid(),
@@ -324,9 +391,28 @@ class BridgeDispatcher:
         if not alive:
             return out
 
-        pc = fb.get_pc()
-        mappings = pwn.get_vmmap()
-        bases = pwn.get_bases(mappings)
+        try:
+            pc = fb.get_pc()
+        except Exception as exc:
+            pc = None
+            warnings.append(f"pc_unavailable: {exc}")
+
+        try:
+            mappings = pwn.get_vmmap()
+            self._maybe_load_target_symbols(mappings)
+            bases = pwn.get_bases(mappings)
+            if self.state.target_binary:
+                tname = os.path.basename(self.state.target_binary)
+                for m in mappings:
+                    obj = m.get("objfile") or ""
+                    if obj and (os.path.realpath(obj) == self.state.target_binary or os.path.basename(obj) == tname):
+                        bases["pie"] = int(m["base"])
+                        break
+        except Exception as exc:
+            mappings = []
+            bases = {}
+            warnings.append(f"vmmap_unavailable: {exc}")
+
         out["pc"] = hex(pc) if pc is not None else None
 
         # Location summary: symbol + offset + source file:line
@@ -345,38 +431,124 @@ class BridgeDispatcher:
             pass
         out["location"] = " ".join(loc_parts)
 
-        regs, chains = pwn.get_registers_and_chains()
-        out["registers"] = self.state.delta.update(regs, chains, full=full_regs)
+        try:
+            regs, chains = pwn.get_registers_and_chains()
+            out["registers"] = self.state.delta.update(regs, chains, full=full_regs)
+        except Exception as exc:
+            regs = {}
+            out["registers"] = {"mode": "error", "error": str(exc)}
+            warnings.append(f"regs_unavailable: {exc}")
 
         if stop_info.get("stop_reason") == "signal" and stop_info.get("signal") == "SIGINT":
-            hint = pwn.detect_stdin_block_hint()
-            if hint:
-                out["hint"] = hint
+            try:
+                hint = pwn.detect_stdin_block_hint()
+                if hint:
+                    out["hint"] = hint
+            except Exception:
+                pass
 
         if profile == "minimal":
-            out["disasm"] = pwn.get_disasm(after=3)
+            try:
+                out["disasm"] = pwn.get_disasm(after=3)
+            except Exception as exc:
+                out["disasm"] = []
+                warnings.append(f"disasm_unavailable: {exc}")
+            if warnings:
+                out["warnings"] = warnings
             return out
 
         if profile in ("standard", "pwn"):
-            out["disasm"] = pwn.get_disasm(after=disasm_lines)
+            try:
+                out["disasm"] = pwn.get_disasm(after=disasm_lines)
+            except Exception as exc:
+                out["disasm"] = []
+                warnings.append(f"disasm_unavailable: {exc}")
         if profile in ("standard", "source"):
-            src = fb.get_source_window(context_lines=source_lines)
-            if src is not None:
-                out["source"] = src
+            try:
+                src = fb.get_source_window(context_lines=source_lines)
+                if src is not None:
+                    out["source"] = src
+            except Exception:
+                pass
         if profile == "source" and "disasm" not in out:
-            out["disasm"] = pwn.get_disasm(after=3)
+            try:
+                out["disasm"] = pwn.get_disasm(after=3)
+            except Exception:
+                out["disasm"] = []
 
-        out["backtrace"] = fb.get_backtrace(limit=bt_limit)
+        try:
+            out["backtrace"] = fb.get_backtrace(limit=bt_limit)
+        except Exception as exc:
+            out["backtrace"] = []
+            warnings.append(f"backtrace_unavailable: {exc}")
 
         if profile == "pwn" or include_stack:
             sp = regs.get("rsp") or regs.get("esp") or regs.get("sp")
             if sp is not None:
-                out["stack"] = pwn.telescope(sp, count=stack_count)
+                try:
+                    out["stack"] = pwn.telescope(sp, count=stack_count)
+                except Exception as exc:
+                    out["stack"] = []
+                    warnings.append(f"stack_unavailable: {exc}")
 
+        if warnings:
+            out["warnings"] = warnings
         return out
+
+    def handle_restart(self, params: dict[str, Any]) -> dict[str, Any] | AsyncWaitToken:
+        """Cleanly terminate any current inferior and restart from scratch."""
+        start_action = str(params.get("start_action") or "run")
+        clear_breakpoints = bool(params.get("clear_breakpoints", False))
+        profile = str(params.get("profile") or "standard")
+
+        if fb.is_process_alive():
+            try:
+                gdb.execute("kill", to_string=True)
+            except Exception:
+                pass
+        if clear_breakpoints:
+            try:
+                gdb.execute("delete breakpoints", to_string=True)
+            except Exception:
+                pass
+
+        self.state.delta.reset()
+        self.state.exited = False
+        self.state.exit_code = None
+        self.state.exec_detected = False
+        self.state.symbol_files_loaded.clear()
+        self.state.last_stop_event = {"stop_reason": "running"}
+        self.state.stop_event.clear()
+
+        if start_action == "none":
+            return {
+                "restarted": True,
+                "alive": False,
+                "stop_reason": "ready",
+                "breakpoints": self._list_breakpoints(),
+            }
+
+        cmd = start_action if start_action in ("run", "start", "starti") else "run"
+        gdb.execute(cmd, to_string=True)
+
+        def _finish() -> dict[str, Any]:
+            snap = self._build_snapshot(profile=profile, full_regs=True)
+            snap["restarted"] = True
+            return snap
+
+        if self.state.stop_event.is_set():
+            return _finish()
+        return AsyncWaitToken(_finish)
 
     def handle_run(self, params: dict[str, Any]) -> dict[str, Any] | AsyncWaitToken:
         action = str(params.get("action") or "continue")
+        if action == "restart":
+            return self.handle_restart(
+                {
+                    "start_action": "run",
+                    "profile": params.get("profile") or "standard",
+                }
+            )
         until = params.get("until")
         count = max(1, int(params.get("count") or 1))
         profile = str(params.get("profile") or "standard")
@@ -392,13 +564,35 @@ class BridgeDispatcher:
             gdb.execute(f"tbreak {bp_loc}", to_string=True)
 
         if action == "run":
+            if fb.is_process_alive():
+                try:
+                    gdb.execute("kill", to_string=True)
+                except Exception:
+                    pass
+                self.state.stop_event.clear()
             self.state.delta.reset()
+            self.state.exit_code = None
+            self.state.exec_detected = False
             gdb.execute("run", to_string=True)
         elif action == "start":
+            if fb.is_process_alive():
+                try:
+                    gdb.execute("kill", to_string=True)
+                except Exception:
+                    pass
+                self.state.stop_event.clear()
             self.state.delta.reset()
+            self.state.exit_code = None
             gdb.execute("start", to_string=True)
         elif action == "starti":
+            if fb.is_process_alive():
+                try:
+                    gdb.execute("kill", to_string=True)
+                except Exception:
+                    pass
+                self.state.stop_event.clear()
             self.state.delta.reset()
+            self.state.exit_code = None
             gdb.execute("starti", to_string=True)
         elif action == "continue":
             if not fb.is_process_alive():
@@ -841,6 +1035,9 @@ class BridgeDispatcher:
             limit = max(1, min(int(params.get("limit") or 60), 200))
             return {"view": "got_plt", **pwn.get_got_plt(limit=limit, name_filter=params.get("filter"))}
 
+        if view == "libc":
+            return {"view": "libc", **pwn.get_libc_info()}
+
         raise ValueError(f"Unsupported inspect_layout view: {view!r}")
 
     def handle_inspect_heap(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -878,10 +1075,21 @@ class BridgeDispatcher:
                 target_frame = older
             target_frame.select()
 
+        cli_cmd_re = re.compile(
+            r"^\s*(x/\S*|p/\S*|info\s+|telescope\b|hexdump\b|vmmap\b|heap\b|bins\b|disass\w*\b|bt\b|context\b)",
+            re.IGNORECASE,
+        )
         results: dict[str, Any] = {}
         try:
             for expr in expressions:
-                expr_s = str(expr)
+                expr_s = str(expr).strip()
+                if cli_cmd_re.match(expr_s):
+                    results[expr_s] = {
+                        "ok": False,
+                        "error": f"'{expr_s}' looks like a GDB/pwndbg CLI command, not a C/GDB expression.",
+                        "hint": "Use `inspect_memory` (for memory/strings/disasm) or `exec_raw` (for arbitrary GDB commands). For a C string pointer in `eval_batch`, pass `(char*)$rax`.",
+                    }
+                    continue
                 try:
                     val = gdb.parse_and_eval(expr_s)
                     results[expr_s] = {

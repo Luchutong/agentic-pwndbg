@@ -96,7 +96,21 @@ class GdbSession:
         self.inferior_pid: int | None = None
         self.pwndbg_loaded: bool = False
         self.pwndbg_version: str | None = None
+        self.init_params: dict[str, Any] = {}
         self.closed: bool = False
+
+    def recent_gdb_logs(self, limit: int = 20) -> list[str]:
+        return list(self._gdb_log)[-limit:]
+
+    @property
+    def is_healthy(self) -> bool:
+        return (
+            not self.closed
+            and not self._desynced
+            and self._sock is not None
+            and self._proc is not None
+            and self._proc.poll() is None
+        )
 
     def start(self, startup_timeout_s: float = 20.0) -> dict[str, Any]:
         """Launch GDB subprocess, load pwndbg + bridge, and complete ping handshake."""
@@ -341,9 +355,15 @@ class GdbSession:
         elif resp.get("alive") is False:
             self.inferior_pid = None
 
-        if method in (protocol.METHOD_RUN, protocol.METHOD_TRACE):
-            delta = self.io.read_delta(timeout_ms=40, max_bytes=4096)
+        if method in (protocol.METHOD_RUN, protocol.METHOD_RESTART, protocol.METHOD_TRACE):
+            delta = self.io.read_delta(timeout_ms=40, max_bytes=8192)
+            resp["stdout_b64"] = delta.get("stdout_b64", "")
+            resp["stdout_hex"] = delta.get("stdout_hex", "")
+            resp["stdout_offset"] = delta.get("stdout_offset", 0)
+            resp["stdout_len"] = delta.get("stdout_len", delta.get("bytes_read", 0))
+            resp["stdout_truncated"] = bool(delta.get("stdout_truncated", delta.get("truncated", False)))
             if delta.get("bytes_read", 0) > 0:
+                resp["stdout_text_preview"] = delta.get("stdout_text_preview", delta.get("text", ""))
                 resp["inferior_stdout_delta"] = delta["text"]
                 if "hex_preview" in delta:
                     resp["inferior_stdout_hex"] = delta["hex_preview"]

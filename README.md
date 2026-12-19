@@ -88,22 +88,25 @@ Optional flags:
 
 ---
 
-## MCP Tools (13 High-Density Primitives)
+## MCP Tools (16 High-Density Primitives)
 
 | Category | Tool | Highlights |
 | :--- | :--- | :--- |
-| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; `gdbinit_mode` (`pwndbg_only`, `user_default`, `plain_gdb`); returns checksec/arch profile |
-| | `debug_io` | Write UTF-8 / `hex` / `base64` stdin and read incremental stdout/stderr from isolated PTY |
+| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; supports `ld_path` + `library_path` + `target_binary` with real target checksec, auto symbol loading & GLIBC compatibility pre-check |
+| | `debug_restart` | Cleanly restart exited/exec'd inferiors, or auto-recover a desynchronized GDB process under the same `session_id` |
+| | `debug_io` | Binary-safe PTY I/O (`stdout_b64`/`stdout_hex`/`stdout_text_preview`) with `expect_text`/`expect_regex`/`expect_b64` wait-then-send semantics |
 | | `debug_stop` | Graceful shutdown + process/PTY/socket cleanup |
-| **Execution** | `debug_run` | `run`, `start`, `starti`, `continue`, `step_in`, `step_over`, `stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, `reverse_continue`, `until`; returns compact stop snapshot + stdout delta; timeout triggers `SIGINT` |
+| **Execution & Batching** | `debug_run` | `run`, `restart`, `start`, `starti`, `continue`, `step_in`, `step_over`, `stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, `reverse_continue`, `until`; returns compact snapshot + lossless stdout delta |
+| | `debug_scenario` | Execute ordered debugging/I/O steps (`breakpoint`, `run`, `expect_and_send`, `eval_batch`, `inspect_*`) server-side in 1 MCP turn |
 | | `debug_breakpoints` | Batch `add` / `remove` / `toggle` / `list` breakpoints, watchpoints, catchpoints; supports `pie+0x..` relative addrs |
 | | `debug_trace` | Collect up to N breakpoint hits + evaluated expressions in 1 tool call inside GDB |
 | | `debug_checkpoint` | Fast `save` / `restore` / `list` / `delete` GDB checkpoints |
-| **pwndbg Inspection** | `inspect_context` | Delta or full registers + `pwndbg.chain`, disasm with branch hints, source window, backtrace, optional stack telescope |
+| **pwndbg & Libc** | `inspect_context` | Delta or full registers + `pwndbg.chain`, disasm with branch hints, source window, backtrace, optional stack telescope |
 | | `inspect_memory` | `telescope` (recursive pointer chains), `hexdump`, `disasm`, or filtered memory `search` |
-| | `inspect_layout` | Filtered `vmmap`, `bases` (`pie`/`libc`/`ld`/`heap`/`stack`), batch `addr_info`, `got_plt` |
+| | `inspect_layout` | Filtered `vmmap`, `bases` (`pie`/`libc`/`ld`/`heap`/`stack`), batch `addr_info`, `got_plt`, or `libc` (version, base & key symbol offsets) |
 | | `inspect_heap` | Graded GLibc ptmalloc view via `pwndbg.aglib.heap`: `summary` -> `bins` -> paginated `chunks` -> `chunk_at` |
-| **Evaluation** | `eval_batch` | Batch evaluate C/GDB expressions/structs/arrays with depth and element caps |
+| | `list_available_libcs` | Discover local `libc.so.6` + loader pairs (`~/how2heap`, `~/glibc-all-in-one`, system dirs) |
+| **Evaluation** | `eval_batch` | Batch evaluate C/GDB expressions/structs/arrays with depth/element caps (warns clearly if a CLI command like `x/s` is passed) |
 | **Escape Hatch** | `exec_raw` | Run any GDB/pwndbg command or short GDB Python snippet with ANSI stripping and spill-to-disk budget |
 
 ---

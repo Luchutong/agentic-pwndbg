@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import os
 import pty
+import re
 import select
 import threading
 import time
@@ -12,6 +13,37 @@ import tty
 from typing import Any, Literal
 
 _POLL_INTERVAL = 0.1
+
+
+def format_escaped_preview(data: bytes, max_chars: int = 512) -> str:
+    """Render a bounded byte preview without splitting an escape sequence."""
+    parts = []
+    for byte in data:
+        part = chr(byte) if 0x20 <= byte <= 0x7E or byte in (9, 10, 13) else f"\\x{byte:02x}"
+        if len(part) > max_chars:
+            break
+        parts.append(part)
+        max_chars -= len(part)
+    return "".join(parts)
+
+
+def _format_output(data: bytes, offset: int, truncated: bool) -> dict[str, Any]:
+    result = {
+        "bytes_read": len(data),
+        "truncated": truncated,
+        "stdout_b64": base64.b64encode(data).decode("ascii"),
+        "stdout_hex": data[:512].hex(),
+        "stdout_offset": offset,
+        "stdout_len": len(data),
+        "stdout_truncated": truncated,
+        "stdout_text_preview": format_escaped_preview(data),
+    }
+    try:
+        result["text"] = data.decode("utf-8")
+    except UnicodeDecodeError:
+        result["text"] = data.decode("utf-8", errors="replace")
+        result["hex_preview"] = data[:64].hex()
+    return result
 
 
 class InferiorIO:
@@ -113,6 +145,15 @@ class InferiorIO:
     def _has_output(self) -> bool:
         return self._read_cursor < self._buffer_offset + len(self._buffer)
 
+    def _consume(self, count: int, *, matched: bool = False) -> tuple[bytes, int, bool]:
+        """Advance the cursor while holding the condition lock."""
+        offset = max(self._read_cursor, self._buffer_offset)
+        start = offset - self._buffer_offset
+        data = bytes(self._buffer[start : start + count])
+        dropped = self._read_cursor < self._buffer_offset
+        self._read_cursor = offset + len(data)
+        return data, offset, dropped or (not matched and self._has_output())
+
     def read_delta(self, timeout_ms: int = 0, max_bytes: int = 8192) -> dict[str, Any]:
         """Read new bytes, leaving bytes past the requested limit for later reads."""
         if timeout_ms < 0 or max_bytes < 0:
@@ -124,23 +165,60 @@ class InferiorIO:
                     lambda: self._has_output() or self._reader_stopped or self._closed.is_set(),
                     timeout_ms / 1000,
                 )
+            output = self._consume(max_bytes)
 
-            dropped = self._read_cursor < self._buffer_offset
-            start = max(self._read_cursor - self._buffer_offset, 0)
-            end = min(start + max_bytes, len(self._buffer))
-            data = bytes(self._buffer[start:end])
-            self._read_cursor = self._buffer_offset + end
-            truncated = dropped or self._has_output()
+        return _format_output(*output)
 
-        try:
-            result = {"text": data.decode("utf-8"), "bytes_read": len(data), "truncated": truncated}
-        except UnicodeDecodeError:
-            result = {
-                "text": data.decode("utf-8", errors="replace"),
-                "hex_preview": data[:64].hex(),
-                "bytes_read": len(data),
-                "truncated": truncated,
-            }
+    def reset_cursor_and_drain(self) -> int:
+        """Discard buffered unread bytes and return the number discarded."""
+        with self._condition:
+            end = self._buffer_offset + len(self._buffer)
+            drained = end - max(self._read_cursor, self._buffer_offset)
+            self._read_cursor = self._buffer_offset = end
+            self._buffer.clear()
+            return drained
+
+    def expect(
+        self,
+        *,
+        expect_text: str | None = None,
+        expect_regex: str | None = None,
+        expect_b64: str | None = None,
+        timeout_ms: int = 3000,
+        max_bytes: int = 65536,
+    ) -> dict[str, Any]:
+        """Read through a byte match, or read up to max_bytes when no match arrives."""
+        if timeout_ms < 0 or max_bytes < 0:
+            raise ValueError("timeout_ms and max_bytes must be nonnegative")
+        if sum(pattern is not None for pattern in (expect_text, expect_regex, expect_b64)) != 1:
+            raise ValueError("Specify exactly one expect pattern")
+
+        if expect_regex is not None:
+            pattern = re.compile(expect_regex.encode("utf-8"), re.DOTALL)
+        elif expect_text is not None:
+            pattern = re.compile(re.escape(expect_text.encode("utf-8")))
+        else:
+            assert expect_b64 is not None
+            pattern = re.compile(re.escape(base64.b64decode(expect_b64)))
+
+        deadline = time.monotonic() + timeout_ms / 1000
+        with self._condition:
+            while True:
+                start = max(self._read_cursor - self._buffer_offset, 0)
+                match = pattern.search(self._buffer[start:])
+                if match is not None:
+                    output = self._consume(match.end(), matched=True)
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or self._reader_stopped or self._closed.is_set():
+                    output = self._consume(max_bytes)
+                    break
+                self._condition.wait(remaining)
+
+        result = _format_output(*output)
+        result["matched"] = match is not None
+        if match is None:
+            result["timed_out"] = True
         return result
 
     def close(self) -> None:

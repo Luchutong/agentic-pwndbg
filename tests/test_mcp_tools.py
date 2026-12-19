@@ -24,9 +24,11 @@ BIN_DIR = FIXTURES_DIR / "bin"
 
 EXPECTED_TOOLS = {
     "debug_start",
+    "debug_restart",
     "debug_io",
     "debug_stop",
     "debug_run",
+    "debug_scenario",
     "debug_breakpoints",
     "debug_trace",
     "debug_checkpoint",
@@ -36,6 +38,7 @@ EXPECTED_TOOLS = {
     "inspect_heap",
     "eval_batch",
     "exec_raw",
+    "list_available_libcs",
 }
 
 
@@ -121,6 +124,14 @@ async def test_mcp_stdio_end_to_end() -> None:
                 assert ev["ok"] is True
                 assert ev["results"]["n"]["value"] == 1
                 assert ev["results"]["packet_head->name"]["value"] == "head"
+
+                # Structured error envelope on unknown session_id (never an uncaught tool exception)
+                missing = _extract_tool_json(
+                    await session.call_tool("debug_run", {"session_id": "nonexistent"})
+                )
+                assert missing["ok"] is False
+                assert missing["error"]["stage"] == "debug_run"
+                assert "suggested_action" in missing["error"]
             finally:
                 closed = _extract_tool_json(
                     await session.call_tool("debug_stop", {"session_id": sid})
