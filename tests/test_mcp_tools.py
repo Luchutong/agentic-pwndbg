@@ -97,50 +97,10 @@ async def test_mcp_stdio_end_to_end() -> None:
                 "verify",
                 "semantic_timeout_ms",
             }.issubset(props)
-            # Concise but sectioned main description; details live in per-property descriptions.
-            assert 2000 <= len(fg_desc) <= 2500
-            for section in (
-                "MODULE RESOLUTION",
-                "MATCHING",
-                "TERMINATORS",
-                "CONSTRAINTS & RANKING",
-                "OUTPUT",
-            ):
-                assert section in fg_desc
-            assert "\n\n" in fg_desc
-            # Every schema property must carry its own description.
-            for prop_name, prop_schema in props.items():
-                assert isinstance(prop_schema.get("description"), str) and prop_schema["description"].strip(), (
-                    f"missing property description for {prop_name}"
-                )
-            all_text = fg_desc + "\n" + "\n".join(str(p.get("description", "")) for p in props.values())
-            for token in (
-                "preset",
-                "avoid_bytes",
-                "must_not_clobber",
-                "stack_delta",
-                "semantic",
-                "verify",
-                "module",
-                "one_gadget",
-                "retf",
-                "ret2csu",
-                "indirect",
-                "intermediate jcc/jmp/call",
-                "pre-constraint/pre-uniqueness",
-            ):
-                assert token in all_text, token
-            # Contradiction fix: indirect call/jmp included for call/jmp/any, excluded from ret/syscall.
-            assert "included only when terminator is 'call', 'jmp', or 'any'" in fg_desc
-            assert "included only when terminator is 'call', 'jmp', or 'any'" in props["terminator"]["description"]
-            assert "excluded from default 'ret' and 'syscall'" in props["terminator"]["description"]
-            # module vs path precedence is documented.
-            assert "`module` wins" in fg_desc
-            assert "takes precedence" in props["path"]["description"]
+            assert len(fg_desc) <= 450
             ds_tool = next(t for t in tools.tools if t.name == "debug_start")
             ds_props = (getattr(ds_tool, "input_schema", None) or {}).get("properties") or {}
-            assert "prebuild_gadget_index" in ds_props
-            assert "prebuild_gadget_index" in (ds_tool.description or "")
+            assert {"prebuild_gadget_index", "driver_cmd", "breakpoints", "auto_run"}.issubset(ds_props)
 
             static_gadgets = _extract_tool_json(
                 await session.call_tool(
@@ -336,3 +296,47 @@ def test_format_exception_strips_ansi_from_gdb_logs() -> None:
     out = _format_exception("stage", ValueError("bad"), _FakeMgr(), session_id="x")  # type: ignore[arg-type]
     assert out["ok"] is False
     assert out["error"]["gdb_log_tail"] == ["err line", "plain"]
+
+
+def test_mcp_schema_token_budget_and_portability() -> None:
+    """Guardrail preventing tool schema/description prompt bloat and non-portable JSON Schema constructs."""
+    from agentic_pwndbg.server.mcp_server import _SERVER_INSTRUCTIONS, create_mcp_server
+
+    mcp, mgr = create_mcp_server()
+    try:
+        tools = asyncio.run(mcp.list_tools())
+    finally:
+        mgr.close_all()
+
+    assert {t.name for t in tools} == EXPECTED_TOOLS
+    assert len(_SERVER_INSTRUCTIONS) <= 1200
+
+    desc_lengths = [len(t.description or "") for t in tools]
+    assert sum(desc_lengths) <= 4000
+    assert max(desc_lengths) <= 450
+
+    payload = [
+        {"name": t.name, "description": t.description, "inputSchema": t.input_schema}
+        for t in tools
+    ]
+    total_chars = len(json.dumps(payload, ensure_ascii=False))
+    assert total_chars <= 20500, f"tools/list schema grew past budget: {total_chars} chars"
+
+    for t in tools:
+        raw = json.dumps(t.input_schema)
+        assert '"const":' not in raw, f"{t.name} contains JSON Schema const"
+        for prop_name, prop in t.input_schema.get("properties", {}).items():
+            if "anyOf" in prop:
+                non_null = [x.get("type") for x in prop["anyOf"] if x.get("type") != "null"]
+                assert len(non_null) <= 1, f"{t.name}.{prop_name} has mixed anyOf: {prop}"
+
+
+def test_package_version_matches_pyproject() -> None:
+    """Keep pyproject.toml and agentic_pwndbg.__version__ strictly synchronized."""
+    import tomllib
+
+    import agentic_pwndbg
+
+    pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    assert data["project"]["version"] == agentic_pwndbg.__version__
