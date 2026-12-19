@@ -1,4 +1,4 @@
-"""MCP Server exposing 17 high-density agent-friendly GDB & pwndbg tools.
+"""MCP Server exposing 18 high-density agent-friendly GDB & pwndbg tools.
 
 Supports both `stdio` and `streamable-http` transports via `mcp` 2.x `MCPServer`.
 All blocking debugger RPC calls are offloaded with `asyncio.to_thread` and wrapped
@@ -15,17 +15,19 @@ from mcp.server.mcpserver import MCPServer
 
 from agentic_pwndbg import __version__, protocol
 from agentic_pwndbg.server import elf_inspect
+from agentic_pwndbg.server.gadgets import find_gadgets as find_gadgets_service
 from agentic_pwndbg.server.manager import SessionManager
 
 _SERVER_INSTRUCTIONS = """\
 agentic-pwndbg provides a persistent, structured GDB + pwndbg debugging session.
 Prefer high-density workflows to minimize turns and token usage:
-1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching, accurate target `checksec`, symbol loading, and GLIBC compatibility checks.
+1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching, accurate target `checksec`, symbol loading, and GLIBC compatibility checks. `follow_fork_mode` defaults to `"parent"` (overriding pwndbg's `"child"` default) so `fork`/`vfork`/`system()` keeps tracking the parent and capturing PTY output; pass `follow_fork_mode="child"` to follow forked children.
 2. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; `stdout_text_preview` is escaped for quick visual reading.
 3. Avoid waiting for full timeouts: use `debug_run(..., until_output="choice: ")` or `until_idle_ms=150`, or `debug_io(..., data="...", auto_continue=True)`.
 4. Use `debug_scenario` to chain multi-step workflows with variable `extract`, `data_expr` (`p64`/`u64`/vars), and `assert_*` in 1 call.
 5. `inspect_heap` works even on stripped libc via heuristic symbol-free fallback: use `view="tcache"` (highlights count=0 residual entries & corruption), `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"` (alias/dangling pointer table scan), or `debug_heap_trace` for malloc/free timelines.
 6. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, and auto-infers untyped global pointer arrays like `notebook[0]`.
+7. `find_gadgets` performs structured ROP gadget search over the session's loaded libc/pie/ld (or a static `path`; x86_64/x86/aarch64), with semantic presets (`pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory access, clobbers, `stack_delta`, opt-in bounded `semantic` expression), module-relative offsets and live byte verification. Prefer it over manually grepping opcode bytes with `inspect_memory(mode='search')` or shelling out to ROPgadget. Pass `debug_start(..., prebuild_gadget_index=true)` to warm the gadget cache in the background.
 """
 
 
@@ -104,7 +106,11 @@ def create_mcp_server(
         description=(
             "Start a persistent GDB + pwndbg debug session (launch, attach, core, remote, or rr_replay). "
             "Supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader when omitted), "
-            "returns real target ELF `checksec`, loads symbols, and checks GLIBC ABI compatibility."
+            "returns real target ELF `checksec`, loads symbols, and checks GLIBC ABI compatibility. "
+            "`follow_fork_mode` defaults to `'parent'` (overriding pwndbg's `'child'` default so `fork`/`vfork`/`system()` "
+            "stays attached to the parent and captures output); pass `'child'` to follow forked children. "
+            "Set `prebuild_gadget_index=true` to build/cache the `find_gadgets` index for loaded libc/pie/ld in a "
+            "background thread right after startup (default false; returns `gadget_index_prebuild` status)."
         ),
     )
     async def debug_start(
@@ -123,11 +129,12 @@ def create_mcp_server(
         remote: str | None = None,
         gdbinit_mode: Literal["pwndbg_only", "user_default", "plain_gdb"] = "pwndbg_only",
         pwndbg_path: str | None = None,
-        follow_fork_mode: Literal["parent", "child"] | None = None,
+        follow_fork_mode: Literal["parent", "child"] | None = "parent",
         detach_on_fork: bool | None = None,
         ignore_signals: list[str] | None = None,
+        prebuild_gadget_index: bool = False,
     ) -> dict[str, Any]:
-        return await _run_tool(
+        res = await _run_tool(
             "debug_start",
             mgr,
             lambda: mgr.create_session(
@@ -151,6 +158,12 @@ def create_mcp_server(
                 ignore_signals=ignore_signals,
             ),
         )
+        if prebuild_gadget_index and isinstance(res, dict) and res.get("ok") and res.get("session_id"):
+            try:
+                res["gadget_index_prebuild"] = mgr.schedule_gadget_prebuild(res["session_id"])
+            except Exception as exc:
+                res["gadget_index_prebuild"] = {"status": "error", "message": str(exc)}
+        return res
 
     @mcp.tool(
         name="debug_restart",
@@ -561,6 +574,9 @@ def create_mcp_server(
             "GLibc heap inspector with multi-VMA symbol-free fallback and direct `main_arena_addr` bins parsing. "
             "Views: `summary`, `tcache` (counts/entries/next/key + anomaly alerts), `bins`, `chunks`, `chunk_at`, "
             "`diff` (compare against `diff_from` snapshot), and `pointers` (alias & dangling pointer scan). "
+            "For `view='bins'`, `bin_types` accepts canonical names `tcache`, `fastbins`, `unsortedbin`, `smallbins`, "
+            "`largebins` as well as shorthand/singular aliases (`fast`/`fastbin`, `unsorted`, `small`/`smallbin`, "
+            "`large`/`largebin`, `tcachebin`, `all`); unknown names return a validation error. "
             "Optional `heap_start`/`heap_end` override detected `[heap]` bounds."
         ),
     )
@@ -682,6 +698,105 @@ def create_mcp_server(
                 "ok": True,
                 "libcs": elf_inspect.list_available_libcs(extra_dirs=extra_dirs),
             },
+        )
+
+    @mcp.tool(
+        name="find_gadgets",
+        description=(
+            "Structured ROP gadget search over an ELF module's executable segments (static Capstone scan for x86_64/x86/aarch64 + "
+            "optional live-session module resolution and runtime byte verification). Does NOT construct ROP "
+            "chains, find one_gadget candidates, or generate exploits. "
+            "Module selection: with `session_id`, pass `module` = 'libc', 'pie'/'binary'/'exe' (target executable), "
+            "'ld'/'loader', an address ('0x7ffff7dd0000') to reverse-lookup its module, a path substring/basename, "
+            "or `path`; `libc` always means the actual libc loaded in the session (never system libc or ld.so). "
+            "Without `session_id`, pass `path='/path/to/elf'` for static scanning (offsets only, no `addr`/verify). "
+            "Offsets are module-relative ELF vaddrs; `addr = base + offset` and `id` ('module+0xoffset') can be "
+            "passed directly to `debug_breakpoints`, `inspect_memory`, or `eval_batch`. "
+            "Matching: `preset` is a semantic template, not a fixed address: 'pop_rdi'/'pop_rsi'/'pop_rdx'/'pop_rax'/"
+            "'pop_rcx'/'pop_rbp' require the target register's final write to be `pop <reg>` ending in ret without "
+            "branches (extra pops allowed, e.g. `pop rsi ; pop r15 ; ret`); 'leave_ret'; 'syscall' matches `syscall` "
+            "or `syscall ; ret`; 'pivot' matches stack pivots (`leave;ret`, `pop rsp`, `mov/xchg rsp,...`); "
+            "'write_mem' matches memory-write gadgets; 'ret2csu' matches the libc_csu_init call patterns. "
+            "`asm` matches normalized Intel syntax ('pop rdi ; ret', lowercase, ' ; ' separators, leading "
+            "`endbr64 ; ` ignored unless included); `regex` searches normalized asm; preset/asm/regex combine with AND. "
+            "`terminator` selects gadget endings: 'ret' (default; ret/ret_imm), 'syscall', 'jmp', 'call', or 'any'; "
+            "indirect jmp/call (JOP) are only scanned when explicitly requested. "
+            "`constraints` (all optional): `avoid_bytes` list of hex byte strings (e.g. ['0x0a','0x00']) matched "
+            "against the gadget's raw code bytes; `min_insns`/`max_insns` (defaults 1/depth); `no_branches` (default "
+            "true, excludes intermediate jcc/call); `reads_memory`/`writes_memory` booleans (false = forbid that "
+            "memory access, true = require it; conservative on unknown effects); `must_not_clobber` list of registers; "
+            "`stack_delta` {min,max} including the ret pop (`pop rdi ; ret` = 16); `require_endbr64` (default false); "
+            "`allow_syscall` (default false, excludes gadgets containing side `syscall` unless syscall preset/"
+            "terminator is selected); `semantic` (opt-in safe boolean expression over gadget fields, e.g. "
+            "\"'rdi' in regs_write and not writes_memory\" — allowed fields: asm, bytes, depth, length, "
+            "stack_delta, reads_memory, writes_memory, regs_read, regs_write, tags, has_branch, has_endbr64, "
+            "unknown_effects, terminator, offset; no calls/attributes/subscripts; bounded by "
+            "`semantic_timeout_ms`, default 250ms). Undeterminable effects are flagged `unknown_effects` and treated conservatively. "
+            "Returns compact rows (`id`, `module`, `offset`, `addr`, `asm`, `bytes`, `stack_delta`, `tags`, "
+            "`verified`) plus `total_matched`, `returned`, `has_more`, `stats` (candidate/excluded counts), optional "
+            "`hint` when filters eliminate everything, and `warnings`. `detailed=true` adds `length`, `depth`, "
+            "`terminator`, `reads_memory`, `writes_memory`, `regs_read`, `regs_write`, `has_branch`, `has_endbr64`, "
+            "`unknown_effects`, `also_at_count`, `also_at` (up to 5 duplicate offsets). `unique=true` (default) groups "
+            "identical gadget bytes across offsets into one row; `unique=false` expands each offset. `offset`/`limit` "
+            "paginate (limit max 100). With `session_id` and `verify=true` (default), bytes at base+offset are compared "
+            "with process memory; mismatches are filtered out and reported in `warnings`. The index is cached under "
+            "~/.cache/agentic-pwndbg/gadgets (override with AGENTIC_PWNDBG_CACHE_DIR); the first depth-6 scan of a large "
+            "libc takes a few seconds. Example: find_gadgets(session_id='...', module='libc', preset='pop_rdi', "
+            "constraints={'avoid_bytes': ['0x0a', '0x00'], 'no_branches': true}, limit=5)."
+        ),
+    )
+    async def find_gadgets(
+        session_id: str | None = None,
+        module: str | None = None,
+        path: str | None = None,
+        preset: Literal[
+            "pop_rdi",
+            "pop_rsi",
+            "pop_rdx",
+            "pop_rax",
+            "pop_rcx",
+            "pop_rbp",
+            "leave_ret",
+            "syscall",
+            "pivot",
+            "write_mem",
+            "ret2csu",
+        ]
+        | None = None,
+        asm: str | None = None,
+        regex: str | None = None,
+        depth: int = 6,
+        terminator: Literal["ret", "syscall", "jmp", "call", "any"] = "ret",
+        constraints: dict[str, Any] | None = None,
+        unique: bool = True,
+        limit: int = 10,
+        offset: int = 0,
+        detailed: bool = False,
+        verify: bool = True,
+        semantic_timeout_ms: int = 250,
+    ) -> dict[str, Any]:
+        return await _run_tool(
+            "find_gadgets",
+            mgr,
+            lambda: find_gadgets_service(
+                mgr,
+                session_id=session_id,
+                module=module,
+                path=path,
+                preset=preset,
+                asm=asm,
+                regex=regex,
+                depth=depth,
+                terminator=terminator,
+                constraints=constraints,
+                unique=unique,
+                limit=limit,
+                offset=offset,
+                detailed=detailed,
+                verify=verify,
+                semantic_timeout_ms=semantic_timeout_ms,
+            ),
+            session_id=session_id,
         )
 
     return mcp, mgr

@@ -10,6 +10,66 @@ _NUM_BINS = 64
 _CHUNK_FLAGS = 7
 _ReadMemory = Callable[[int, int], bytes]
 
+CANONICAL_BIN_TYPES: tuple[str, ...] = (
+    "tcache",
+    "fastbins",
+    "unsortedbin",
+    "smallbins",
+    "largebins",
+)
+ARENA_BIN_TYPES: tuple[str, ...] = (
+    "fastbins",
+    "unsortedbin",
+    "smallbins",
+    "largebins",
+)
+_BIN_TYPE_ALIASES: dict[str, str] = {
+    "tcache": "tcache",
+    "tcachebin": "tcache",
+    "tcachebins": "tcache",
+    "fast": "fastbins",
+    "fastbin": "fastbins",
+    "fastbins": "fastbins",
+    "unsorted": "unsortedbin",
+    "unsortedbin": "unsortedbin",
+    "unsortedbins": "unsortedbin",
+    "small": "smallbins",
+    "smallbin": "smallbins",
+    "smallbins": "smallbins",
+    "large": "largebins",
+    "largebin": "largebins",
+    "largebins": "largebins",
+}
+
+
+def normalize_bin_types(
+    bin_types: list[str] | None,
+    *,
+    allowed: tuple[str, ...] = CANONICAL_BIN_TYPES,
+) -> list[str]:
+    """Normalize heap `bin_types` aliases to canonical names and reject unknown entries."""
+    if not bin_types:
+        return list(allowed)
+    selected: set[str] = set()
+    unknown: list[str] = []
+    for raw in bin_types:
+        key = re.sub(r"[\s_-]+", "", str(raw).strip().lower())
+        if key == "all":
+            selected.update(allowed)
+            continue
+        canonical = _BIN_TYPE_ALIASES.get(key)
+        if canonical is None:
+            unknown.append(str(raw))
+        elif canonical in allowed:
+            selected.add(canonical)
+    if unknown:
+        raise ValueError(
+            f"Unknown bin_types: {unknown!r}. Valid values: "
+            "tcache, fastbins (or fast/fastbin), unsortedbin (or unsorted), "
+            "smallbins (or small/smallbin), largebins (or large/largebin), all."
+        )
+    return [name for name in allowed if name in selected]
+
 
 def parse_glibc_minor(glibc_version: str | None) -> tuple[int, int] | None:
     """Extract the major and minor version from a glibc release label."""
@@ -528,10 +588,8 @@ def inspect_arena_bins(
     fastbins_addr = main_arena_addr + (state_offset + ptrsize - 1) // ptrsize * ptrsize
     top_addr_slot = fastbins_addr + 10 * ptrsize
     bins_addr = top_addr_slot + alignment
-    bins: dict[str, dict[str, Any]] = {
-        name: {} for name in ("fastbins", "unsortedbin", "smallbins", "largebins")
-    }
-    requested = set(bin_types) if bin_types else set(bins)
+    bins: dict[str, dict[str, Any]] = {name: {} for name in ARENA_BIN_TYPES}
+    requested = set(normalize_bin_types(bin_types, allowed=ARENA_BIN_TYPES))
 
     top_addr, last_remainder = _read_header(read_memory, top_addr_slot, ptrsize, endian) or (0, 0)
     top_header = _read_header(read_memory, top_addr, ptrsize, endian) if top_addr else None

@@ -1,4 +1,5 @@
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -19,6 +20,12 @@ int main(int argc, char **argv)
         execv("/bin/echo", exec_argv);
         perror("execv");
         return 1;
+    }
+
+    if (argc > 1 && strcmp(argv[1], "--system") == 0) {
+        int rc = system("echo SYSTEM_CHILD_OK");
+        printf("PARENT_AFTER_SYSTEM rc=%d\n", rc);
+        return 0;
     }
 
     puts("RAW_DONE");

@@ -42,6 +42,14 @@ def _bootstrap() -> None:
 
     pwn.disable_pwndbg_noise()
 
+    # pwndbg overrides GDB's default follow-fork-mode to "child", which detaches
+    # the parent on fork/vfork/system(). Reset to "parent" as the deterministic baseline;
+    # `init_target` can still override this explicitly per session.
+    try:
+        gdb.execute("set follow-fork-mode parent", to_string=True)
+    except Exception:
+        pass
+
     sock_path = os.environ.get("AGENTIC_PWNDBG_SOCK")
     if not sock_path:
         raise RuntimeError("AGENTIC_PWNDBG_SOCK environment variable is not set")

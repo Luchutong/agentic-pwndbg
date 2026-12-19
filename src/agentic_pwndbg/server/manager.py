@@ -8,6 +8,7 @@ import os
 import re
 import struct
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -218,6 +219,8 @@ class SessionManager:
         self._gdb_binary = gdb_binary
         self._sessions: dict[str, GdbSession] = {}
         self._lock = threading.Lock()
+        self._gadget_prebuild: dict[str, dict[str, Any]] = {}
+        self._prebuild_lock = threading.Lock()
         atexit.register(self.close_all)
 
     def create_session(
@@ -238,7 +241,7 @@ class SessionManager:
         remote: str | None = None,
         gdbinit_mode: str = "pwndbg_only",
         pwndbg_path: str | None = None,
-        follow_fork_mode: str | None = None,
+        follow_fork_mode: str | None = "parent",
         detach_on_fork: bool | None = None,
         ignore_signals: list[str] | None = None,
         session_id: str | None = None,
@@ -262,6 +265,12 @@ class SessionManager:
         if mode == "launch" and not launch_binary:
             raise ValueError(
                 "'binary' (or 'target_binary') is required for mode='launch'"
+            )
+
+        effective_follow_fork = follow_fork_mode or "parent"
+        if effective_follow_fork not in ("parent", "child"):
+            raise ValueError(
+                f"Unsupported follow_fork_mode: {effective_follow_fork!r} (expected 'parent' or 'child')"
             )
 
         # Resolve relative target_binary against cwd when provided
@@ -300,7 +309,7 @@ class SessionManager:
             "core": core,
             "remote": remote,
             "inferior_tty": session.io.slave_path,
-            "follow_fork_mode": follow_fork_mode,
+            "follow_fork_mode": effective_follow_fork,
             "detach_on_fork": detach_on_fork,
             "ignore_signals": list(ignore_signals) if ignore_signals else None,
         }
@@ -320,7 +329,7 @@ class SessionManager:
             "remote": remote,
             "gdbinit_mode": gdbinit_mode,
             "pwndbg_path": pwndbg_path,
-            "follow_fork_mode": follow_fork_mode,
+            "follow_fork_mode": effective_follow_fork,
             "detach_on_fork": detach_on_fork,
             "ignore_signals": list(ignore_signals) if ignore_signals else None,
         }
@@ -389,8 +398,11 @@ class SessionManager:
             "target_binary": resolved_target,
             "inferior_tty": session.io.slave_path,
             "inferior_pid": init_res.get("inferior_pid"),
+            "follow_fork_mode": init_res.get("follow_fork_mode", effective_follow_fork),
             "profile": profile,
         }
+        if init_res.get("detach_on_fork") is not None:
+            out["detach_on_fork"] = init_res["detach_on_fork"]
         if libc_override_applied is not None:
             out["libc_override_applied"] = libc_override_applied
         if loader_match_info is not None:
@@ -993,9 +1005,118 @@ class SessionManager:
             for s in items
         ]
 
+    @staticmethod
+    def _snapshot_prebuild(status: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "status": status["status"],
+            "session_id": status["session_id"],
+            "depth": status["depth"],
+            "targets": list(status["targets"]),
+            "completed": [dict(item) for item in status["completed"]],
+            "errors": [dict(item) for item in status["errors"]],
+            "started_at": status["started_at"],
+            "finished_at": status["finished_at"],
+        }
+
+    def schedule_gadget_prebuild(
+        self,
+        session_id: str,
+        *,
+        depth: int = 6,
+        modules: tuple[str, ...] | list[str] = ("libc", "pie", "ld"),
+    ) -> dict[str, Any]:
+        """Build/cache gadget indexes for loaded session modules in a background thread."""
+        session = self.get_session(session_id)
+        if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 10:
+            raise ValueError("prebuild depth must be an integer between 1 and 10")
+        targets = [str(m).strip() for m in modules if str(m).strip()]
+        if not targets:
+            raise ValueError("prebuild modules list must not be empty")
+        status: dict[str, Any] = {
+            "status": "scheduled",
+            "session_id": session_id,
+            "depth": depth,
+            "targets": targets,
+            "completed": [],
+            "errors": [],
+            "started_at": time.time(),
+            "finished_at": None,
+        }
+        with self._prebuild_lock:
+            self._gadget_prebuild[session_id] = status
+        thread = threading.Thread(
+            target=self._run_gadget_prebuild,
+            args=(session, status),
+            name=f"gadget-prebuild-{session_id}",
+            daemon=True,
+        )
+        with self._prebuild_lock:
+            status["status"] = "running"
+        thread.start()
+        return self._snapshot_prebuild(status)
+
+    def _run_gadget_prebuild(self, session: GdbSession, status: dict[str, Any]) -> None:
+        from agentic_pwndbg.server.gadgets import cache as gadget_cache
+        from agentic_pwndbg.server.gadgets import resolver as gadget_resolver
+        from agentic_pwndbg.server.gadgets import scanner as gadget_scanner
+
+        depth = int(status["depth"])
+        try:
+            for token in status["targets"]:
+                if session.closed:
+                    raise RuntimeError("session closed before prebuild finished")
+                try:
+                    warnings: list[str] = []
+                    info = gadget_resolver.resolve_module(
+                        session=session,
+                        module=token,
+                        path=None,
+                        warnings=warnings,
+                    )
+                    gadgets, meta = gadget_cache.load_or_build(
+                        info.elf,
+                        depth=depth,
+                        policy=gadget_scanner.DEFAULT_POLICY,
+                    )
+                    entry = {
+                        "module": token,
+                        "resolved_module": info.name,
+                        "path": info.path,
+                        "gadget_count": len(gadgets),
+                        "cache_hit": bool(meta.get("hit")),
+                        "build_depth": meta.get("build_depth"),
+                    }
+                    with self._prebuild_lock:
+                        status["completed"].append(entry)
+                except Exception as exc:
+                    with self._prebuild_lock:
+                        status["errors"].append({"module": token, "message": str(exc)})
+            with self._prebuild_lock:
+                if status["completed"] and not status["errors"]:
+                    status["status"] = "completed"
+                elif status["completed"]:
+                    status["status"] = "completed_with_errors"
+                else:
+                    status["status"] = "failed"
+                status["finished_at"] = time.time()
+        except Exception as exc:
+            with self._prebuild_lock:
+                status["errors"].append({"module": "*", "message": str(exc)})
+                status["status"] = "failed"
+                status["finished_at"] = time.time()
+
+    def gadget_prebuild_status(self, session_id: str) -> dict[str, Any]:
+        with self._prebuild_lock:
+            status = self._gadget_prebuild.get(session_id)
+            if status is None:
+                return {"status": "idle", "session_id": session_id}
+            return self._snapshot_prebuild(status)
+
     def close_session(self, session_id: str) -> dict[str, Any]:
         with self._lock:
             session = self._sessions.pop(session_id, None)
+        with self._prebuild_lock:
+            self._gadget_prebuild.pop(session_id, None)
         if session is None:
             return {
                 "ok": False,
@@ -1013,6 +1134,8 @@ class SessionManager:
         with self._lock:
             sessions = list(self._sessions.values())
             self._sessions.clear()
+        with self._prebuild_lock:
+            self._gadget_prebuild.clear()
         for s in sessions:
             try:
                 s.close()

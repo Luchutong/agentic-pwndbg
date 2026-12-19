@@ -359,6 +359,31 @@ def test_inspect_arena_bins_bounds_and_filters_chains():
     assert (small + 0x10, 8) not in memory.reads
     assert (next_large + 0x10, 8) not in memory.reads
 
+    # Shorthand/singular aliases should normalize cleanly to canonical bin names
+    aliased = heap_nosym.inspect_arena_bins(
+        memory.read, arena, bin_types=["smallbin", "large", "unsorted"], max_chain=1
+    )
+    assert aliased["bins"]["smallbins"] == {
+        "0x3f0": {"fd_chain": [hex(small)], "bk_chain": [hex(small)]}
+    }
+    assert aliased["bins"]["largebins"]["0x40"]["fd_chain"] == [hex(large)]
+
+
+def test_normalize_bin_types_aliases_and_validation():
+    assert heap_nosym.normalize_bin_types(None) == list(heap_nosym.CANONICAL_BIN_TYPES)
+    assert heap_nosym.normalize_bin_types(["all"]) == list(heap_nosym.CANONICAL_BIN_TYPES)
+    assert heap_nosym.normalize_bin_types(
+        ["unsorted", "fastbin", "smallbin", "largebin", "tcachebin"]
+    ) == ["tcache", "fastbins", "unsortedbin", "smallbins", "largebins"]
+    assert heap_nosym.normalize_bin_types(["FAST", "Unsorted_Bin", "small-bins"]) == [
+        "fastbins",
+        "unsortedbin",
+        "smallbins",
+    ]
+    assert heap_nosym.normalize_bin_types(["tcache"], allowed=heap_nosym.ARENA_BIN_TYPES) == []
+    with pytest.raises(ValueError, match="Unknown bin_types"):
+        heap_nosym.normalize_bin_types(["unsorted", "not_a_real_bin"])
+
 
 @pytest.fixture
 def sample_heap():

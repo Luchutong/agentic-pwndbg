@@ -40,6 +40,7 @@ EXPECTED_TOOLS = {
     "eval_batch",
     "exec_raw",
     "list_available_libcs",
+    "find_gadgets",
 }
 
 
@@ -79,6 +80,67 @@ async def test_mcp_stdio_end_to_end() -> None:
             tools = await session.list_tools()
             names = {t.name for t in tools.tools}
             assert EXPECTED_TOOLS.issubset(names)
+
+            fg_tool = next(t for t in tools.tools if t.name == "find_gadgets")
+            fg_desc = fg_tool.description or ""
+            for token in (
+                "preset",
+                "avoid_bytes",
+                "must_not_clobber",
+                "stack_delta",
+                "semantic",
+                "verify",
+                "module",
+                "one_gadget",
+            ):
+                assert token in fg_desc
+            schema = getattr(fg_tool, "input_schema", None) or {}
+            props = schema.get("properties") or {}
+            assert {
+                "session_id",
+                "module",
+                "path",
+                "preset",
+                "constraints",
+                "terminator",
+                "limit",
+                "detailed",
+                "verify",
+                "semantic_timeout_ms",
+            }.issubset(props)
+            ds_tool = next(t for t in tools.tools if t.name == "debug_start")
+            ds_props = (getattr(ds_tool, "input_schema", None) or {}).get("properties") or {}
+            assert "prebuild_gadget_index" in ds_props
+            assert "prebuild_gadget_index" in (ds_tool.description or "")
+
+            static_gadgets = _extract_tool_json(
+                await session.call_tool(
+                    "find_gadgets",
+                    {
+                        "path": str(BIN_DIR / "gadget_blob"),
+                        "preset": "pop_rdi",
+                        "limit": 2,
+                    },
+                )
+            )
+            assert static_gadgets["ok"] is True
+            assert static_gadgets["module"]["source"] == "file"
+            assert static_gadgets["total_matched"] >= 1
+            assert static_gadgets["gadgets"][0]["offset"].startswith("0x")
+            assert "addr" not in static_gadgets["gadgets"][0]
+
+            bad_gadgets = _extract_tool_json(
+                await session.call_tool(
+                    "find_gadgets",
+                    {
+                        "path": str(BIN_DIR / "gadget_blob"),
+                        "constraints": {"bogus": 1},
+                    },
+                )
+            )
+            assert bad_gadgets["ok"] is False
+            assert bad_gadgets["error"]["stage"] == "find_gadgets"
+            assert "Unknown constraints" in bad_gadgets["error"]["message"]
 
             started = _extract_tool_json(
                 await session.call_tool(

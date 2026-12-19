@@ -463,3 +463,91 @@ def test_v033_heap_trace_caller_filter_starti_and_loader_internal(
             assert int(ev["size"], 16) < (1 << 36)
 
 
+def test_default_follow_fork_mode_parent_captures_system_output(manager: SessionManager) -> None:
+    """Default debug_start must override pwndbg's follow-fork-mode=child to parent."""
+    import base64
+
+    target = str(BIN_DIR / "target_exec")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        args=["--system"],
+        gdbinit_mode="pwndbg_only",
+    )
+    assert started["ok"] is True
+    assert started["follow_fork_mode"] == "parent"
+    sid = started["session_id"]
+    session = manager.get_session(sid)
+
+    done = session.call(
+        protocol.METHOD_RUN,
+        {"action": "run", "profile": "minimal"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert done["ok"] is True
+    assert done["stop_reason"] == "exited"
+    raw = base64.b64decode(done["stdout_b64"])
+    assert b"SYSTEM_CHILD_OK" in raw
+    assert b"PARENT_AFTER_SYSTEM" in raw
+
+    # Explicit follow_fork_mode="child" must still be honored when requested
+    child_started = manager.create_session(
+        mode="launch",
+        binary=target,
+        args=["--system"],
+        gdbinit_mode="pwndbg_only",
+        follow_fork_mode="child",
+    )
+    assert child_started["ok"] is True
+    assert child_started["follow_fork_mode"] == "child"
+
+
+def test_inspect_heap_bins_aliases_and_unknown_validation(manager: SessionManager) -> None:
+    """inspect_heap(view='bins', bin_types=...) must accept aliases like 'unsorted'/'smallbin' and reject unknown names."""
+    target = str(BIN_DIR / "target_heap")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        gdbinit_mode="pwndbg_only",
+    )
+    assert started["ok"] is True
+    session = manager.get_session(started["session_id"])
+
+    session.call(
+        protocol.METHOD_BREAKPOINTS,
+        {"action": "add", "specs": [{"location": "heap_inspect_point"}]},
+    )
+    hit = session.call(
+        protocol.METHOD_RUN,
+        {"action": "run", "profile": "minimal"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert hit["ok"] is True
+    assert hit["stop_reason"] == "breakpoint"
+
+    aliased = session.call(
+        protocol.METHOD_INSPECT_HEAP,
+        {
+            "view": "bins",
+            "bin_types": ["unsorted", "fastbin", "smallbin", "largebin", "tcache"],
+        },
+    )
+    assert aliased["ok"] is True
+    assert "unsortedbin" in aliased["bins"]
+    assert "fastbins" in aliased["bins"]
+    assert "smallbins" in aliased["bins"]
+    assert "largebins" in aliased["bins"]
+    assert "tcache" in aliased["bins"]
+    assert len(aliased["bins"]["unsortedbin"]) >= 1
+
+    bad = session.call(
+        protocol.METHOD_INSPECT_HEAP,
+        {"view": "bins", "bin_types": ["unsorted", "bogus_bin"]},
+    )
+    assert bad["ok"] is False
+    assert "Unknown bin_types" in bad["error"]["message"]
+
+
+

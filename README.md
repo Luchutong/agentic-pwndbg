@@ -88,11 +88,11 @@ Optional flags:
 
 ---
 
-## MCP Tools (17 High-Density Primitives)
+## MCP Tools (18 High-Density Primitives)
 
 | Category | Tool | Highlights |
 | :--- | :--- | :--- |
-| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; supports `libc_path`/`library_path` with automatic compatible loader matching, real target `checksec`, auto symbol loading & GLIBC ABI compatibility check |
+| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; defaults `follow_fork_mode="parent"` (overriding pwndbg's `"child"` default so `fork`/`vfork`/`system()` keeps tracking parent & PTY output); supports `libc_path`/`library_path` with auto loader matching, real target `checksec`, auto symbol loading & GLIBC ABI check; `prebuild_gadget_index=true` warms the gadget cache for loaded libc/pie/ld in a background thread |
 | | `debug_restart` | Cleanly restart exited/exec'd inferiors, or auto-recover a desynchronized GDB process under the same `session_id` |
 | | `debug_io` | Binary-safe PTY I/O (`stdout_b64`/`stdout_hex`/`stdout_text_preview`) with unified `data` aliases, `expect_*`, `auto_continue=True`, and paused-state diagnostics |
 | | `debug_stop` | Graceful shutdown + process/PTY/socket cleanup |
@@ -105,10 +105,44 @@ Optional flags:
 | **pwndbg & Heap** | `inspect_context` | Delta or full registers + `pwndbg.chain`, disasm with branch hints, source window, backtrace, optional stack telescope, and `include` filter |
 | | `inspect_memory` | `telescope` (recursive pointer chains), `hexdump`, `disasm`, or filtered memory `search` |
 | | `inspect_layout` | Filtered `vmmap`, `bases` (distinguishes `target_pie`/`pie` vs `loader` + `libc`/`heap`/`stack`), batch `addr_info`, `got_plt`, or `libc` |
-| | `inspect_heap` | GLibc heap inspector with automatic symbol-free fallback (`heuristic_nosym`): `summary`, `tcache` (count=0 residual & corruption alerts), `bins`, `chunks`, `chunk_at`, `diff` (snapshot comparison), and `pointers` (alias & dangling pointer table scan) |
+| | `inspect_heap` | GLibc heap inspector with automatic symbol-free fallback (`heuristic_nosym`): `summary`, `tcache` (count=0 residual & corruption alerts), `bins` (`bin_types`: `tcache`, `fastbins`/`fastbin`/`fast`, `unsortedbin`/`unsorted`, `smallbins`/`smallbin`/`small`, `largebins`/`largebin`/`large`, `all`), `chunks`, `chunk_at`, `diff` (snapshot comparison), and `pointers` (alias & dangling pointer table scan) |
 | | `list_available_libcs` | Discover local `libc.so.6` + loader pairs (`~/how2heap`, `~/glibc-all-in-one`, system dirs) |
+| **Gadget Search** | `find_gadgets` | Structured ROP gadget search over the session's loaded `libc`/`pie`/`ld` (or a static `path`): semantic presets (`pop_rdi`/`pop_rsi`/`pop_rdx`/`pop_rax`/`pop_rcx`/`pop_rbp`/`leave_ret`/`syscall`/`pivot`/`write_mem`/`ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory reads/writes, `must_not_clobber`, `stack_delta`, `require_endbr64`, `allow_syscall`), module-relative offsets, live byte verification, and a disk cache |
 | **Evaluation** | `eval_batch` | Batch evaluate C/GDB expressions or compact helpers (`u64`, `u32`, `i64`, `ptr_at`, `cstr`, `bytes_at`) with auto-inferred untyped pointer arrays |
 | **Escape Hatch** | `exec_raw` | Run any GDB/pwndbg command or short GDB Python snippet with ANSI stripping and spill-to-disk budget |
+
+
+## Gadget Search (`find_gadgets`)
+
+`find_gadgets` scans an ELF module's executable PT_LOAD segments with Capstone (terminator-driven reverse disassembly for x86_64/x86/aarch64) and returns structured, deduplicated gadgets. It is a **find/verify** tool: it does not construct ROP chains, search `one_gadget` candidates, or generate exploits. On AArch64, `ret`/`svc`/`br`/`blr` terminators and `sp` adjustments/pivots are modelled (`has_endbr64` also tracks leading `bti`).
+
+- **Module selection**: with `session_id`, pass `module` = `libc` | `pie`/`binary`/`exe` | `ld`/`loader` | an address (`0x7ffff7dd0000`, reverse-looked-up) | a path substring, or `path`. `libc` always resolves to the libc actually loaded in the session (never the host libc or `ld.so` symbols). Without `session_id`, pass `path='/path/to/elf'` for static scanning (offsets only).
+- **Addresses**: offsets are ELF virtual addresses relative to the module load base (`addr = base + offset`). The returned `id` (`libc+0x2a3e5`, `pie+0x1234`) can be passed directly to `debug_breakpoints`, `inspect_memory`, or `eval_batch`.
+- **Matching**: `preset` is a semantic template (e.g. `pop_rsi` also matches `pop rsi ; pop r15 ; ret`), `asm` matches normalized Intel syntax (`'pop rdi ; ret'`), and `regex` searches normalized asm; all combine with AND.
+- **Constraints** (`constraints` object): `avoid_bytes` (hex byte list, e.g. `['0x0a','0x00']`), `min_insns`/`max_insns`, `no_branches` (default `true`), `reads_memory`/`writes_memory` (`false` = forbid, `true` = require), `must_not_clobber`, `stack_delta` `{min,max}` (includes the `ret` pop; `pop rdi ; ret` = 16), `require_endbr64`, `allow_syscall`, and an opt-in safe boolean `semantic` expression over gadget fields (e.g. `'rdi' in regs_write and not writes_memory`, no calls/attributes/subscripts) bounded by `semantic_timeout_ms` (default 250ms).
+- **Results**: compact rows (`id`, `module`, `offset`, `addr`, `asm`, `bytes`, `stack_delta`, `tags`, `verified`) plus `stats` funnel counters and a `hint` when filters eliminate all candidates; `detailed=true` adds length/depth/registers/branch/endbr64 and duplicate offsets (`also_at`). `unique=true` merges identical gadget bytes; `unique=false` expands every offset. `offset`/`limit` paginate (limit ≤ 100).
+- **Verification**: with `session_id` and `verify=true` (default), bytes are compared against process memory at `base+offset`; mismatches are filtered and reported in `warnings`.
+- **Caching**: indexes are cached under `~/.cache/agentic-pwndbg/gadgets` (override with `AGENTIC_PWNDBG_CACHE_DIR`) keyed by ELF SHA-256, architecture, depth tier, terminator policy and Capstone version. Large scans are parallelized with forked worker processes (`AGENTIC_PWNDBG_SCAN_WORKERS=1` disables this). Pass `debug_start(..., prebuild_gadget_index=true)` to warm indexes for loaded `libc`/`pie`/`ld` in a background thread (poll via `SessionManager.gadget_prebuild_status(session_id)`).
+
+
+### Programmatic API (for ROP builders / internal consumers)
+
+The same gadget index and schema are available without MCP formatting for downstream consumers (e.g. a future `build_rop` tool):
+
+```python
+from agentic_pwndbg.server.gadgets import GADGET_SCHEMA_VERSION, open_gadget_index
+
+index = open_gadget_index(path="/path/to/libc.so.6", depth=6)
+result = index.search(preset="pop_rdi", constraints={"semantic": "'rdi' in regs_write"}, limit=5)
+for g in result.gadgets:          # typed Gadget dataclasses: offset/addr/asm/bytes/tags/regs_*
+    print(g.id, g.offset, g.asm, g.stack_delta)
+
+# or iterate every matching offset (builder-friendly pagination)
+for g in index.iter_gadgets(preset="pop_rsi", unique=False, max_results=50):
+    ...
+```
+
+Use `GadgetIndex.from_session(session, module="libc")` (or `open_gadget_index(session=session, module="libc")`) to attach the live session base so each `Gadget` carries `addr = base + offset`. `result.to_dict()` emits `schema_version = GADGET_SCHEMA_VERSION`.
 
 ---
 

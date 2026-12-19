@@ -205,6 +205,8 @@ class BridgeDispatcher:
             protocol.METHOD_EVAL_BATCH: self.handle_eval_batch,
             protocol.METHOD_EXEC_RAW: self.handle_exec_raw,
             protocol.METHOD_GET_INFERIOR_PID: self.handle_get_inferior_pid,
+            protocol.METHOD_GET_MODULES: self.handle_get_modules,
+            protocol.METHOD_READ_MEMORY_BATCH: self.handle_read_memory_batch,
             protocol.METHOD_SHUTDOWN: self.handle_shutdown,
         }
 
@@ -242,6 +244,74 @@ class BridgeDispatcher:
 
     def handle_get_inferior_pid(self, params: dict[str, Any]) -> dict[str, Any]:
         return {"pid": fb.get_inferior_pid()}
+
+    def handle_get_modules(self, params: dict[str, Any]) -> dict[str, Any]:
+        mappings = pwn.get_vmmap()
+        bases = self._get_bases(mappings)
+        grouped: dict[str, dict[str, Any]] = {}
+        for m in mappings:
+            obj = m.get("objfile") or ""
+            if not obj or obj.startswith("["):
+                continue
+            entry = grouped.get(obj)
+            if entry is None:
+                entry = {
+                    "path": obj,
+                    "base": int(m.get("base", m["start"])),
+                    "mappings": [],
+                }
+                grouped[obj] = entry
+            entry["mappings"].append(
+                {
+                    "start": int(m["start"]),
+                    "end": int(m["end"]),
+                    "size": int(m.get("size", int(m["end"]) - int(m["start"]))),
+                    "offset": int(m.get("offset", 0)),
+                    "perms": str(m.get("perms", "")),
+                }
+            )
+        return {
+            "target_binary": self.state.target_binary,
+            "bases": {k: hex(v) for k, v in bases.items() if isinstance(v, int)},
+            "modules": list(grouped.values()),
+        }
+
+    def handle_read_memory_batch(self, params: dict[str, Any]) -> dict[str, Any]:
+        reads = params.get("reads")
+        if not isinstance(reads, list):
+            raise ValueError("'reads' must be a list of {addr, size} objects")
+        if len(reads) > 256:
+            raise ValueError("At most 256 reads are allowed per call")
+        total = 0
+        results: list[dict[str, Any]] = []
+        for item in reads:
+            if not isinstance(item, dict):
+                results.append({"ok": False, "error": "invalid read item"})
+                continue
+            try:
+                addr_raw = item.get("addr")
+                if isinstance(addr_raw, int):
+                    addr = addr_raw
+                else:
+                    addr = int(str(addr_raw), 0)
+                size = int(item.get("size", 0))
+            except Exception as exc:
+                results.append({"ok": False, "error": f"invalid addr/size: {exc}"})
+                continue
+            if not 0 <= size <= 4096:
+                results.append({"ok": False, "error": "size out of range (0..4096)"})
+                continue
+            if total + size > 16384:
+                results.append({"ok": False, "error": "total read budget (16384 bytes) exceeded"})
+                continue
+            total += size
+            try:
+                raw = fb.read_memory(addr, size)
+                results.append({"ok": True, "hex": bytes(raw).hex()})
+            except Exception as exc:
+                results.append({"ok": False, "error": str(exc)})
+        return {"results": results}
+
 
     def handle_shutdown(self, params: dict[str, Any]) -> dict[str, Any]:
         self.state.shutdown_requested = True
@@ -292,8 +362,12 @@ class BridgeDispatcher:
             gdb_tty = str(inferior_tty).replace("\\", "\\\\").replace(" ", "\\ ")
             gdb.execute(f"set inferior-tty {gdb_tty}", to_string=True)
 
-        if follow_fork in ("parent", "child"):
-            gdb.execute(f"set follow-fork-mode {follow_fork}", to_string=True)
+        follow_fork = params.get("follow_fork_mode") or "parent"
+        if follow_fork not in ("parent", "child"):
+            raise ValueError(
+                f"Unsupported follow_fork_mode: {follow_fork!r} (expected 'parent' or 'child')"
+            )
+        gdb.execute(f"set follow-fork-mode {follow_fork}", to_string=True)
         if detach_on_fork is not None:
             gdb.execute(f"set detach-on-fork {'on' if detach_on_fork else 'off'}", to_string=True)
         if ignore_signals:
@@ -342,11 +416,28 @@ class BridgeDispatcher:
             except Exception:
                 pass
 
+        effective_follow_fork = follow_fork
+        effective_detach_on_fork: bool | None = detach_on_fork
+        try:
+            param_ff = gdb.parameter("follow-fork-mode")
+            if isinstance(param_ff, str) and param_ff:
+                effective_follow_fork = param_ff
+        except Exception:
+            pass
+        try:
+            param_dof = gdb.parameter("detach-on-fork")
+            if isinstance(param_dof, bool):
+                effective_detach_on_fork = param_dof
+        except Exception:
+            pass
+
         profile = pwn.get_binary_profile()
         return {
             "mode": mode,
             "profile": profile,
             "inferior_pid": fb.get_inferior_pid(),
+            "follow_fork_mode": effective_follow_fork,
+            "detach_on_fork": effective_detach_on_fork,
         }
 
     def _maybe_load_target_symbols(self, mappings: list[dict[str, Any]]) -> None:

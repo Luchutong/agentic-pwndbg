@@ -30,6 +30,8 @@ METHOD_INSPECT_HEAP = "inspect_heap"
 METHOD_EVAL_BATCH = "eval_batch"
 METHOD_EXEC_RAW = "exec_raw"
 METHOD_GET_INFERIOR_PID = "get_inferior_pid"
+METHOD_GET_MODULES = "get_modules"
+METHOD_READ_MEMORY_BATCH = "read_memory_batch"
 METHOD_SHUTDOWN = "shutdown"
 
 # Canonical error codes

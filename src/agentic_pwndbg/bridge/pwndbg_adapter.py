@@ -13,6 +13,7 @@ from typing import Any
 import gdb
 
 from agentic_pwndbg.bridge import gdb_fallback as fb
+from agentic_pwndbg.elf_reader import ElfFile
 
 try:
     import pwndbg  # type: ignore[import-not-found]
@@ -510,6 +511,12 @@ def inspect_heap(
 
     from agentic_pwndbg.bridge import heap_nosym as nosym
 
+    norm_bin_types = (
+        nosym.normalize_bin_types(bin_types)
+        if view == "bins" and bin_types is not None
+        else None
+    )
+
     arch_info = fb.get_arch_info()
     ptrsize = int(arch_info["ptrsize"])
     endian = str(arch_info["endian"])
@@ -681,7 +688,7 @@ def inspect_heap(
                 glibc_version=glibc_ver,
                 ptrsize=ptrsize,
                 endian=endian,
-                bin_types=bin_types,
+                bin_types=norm_bin_types if view == "bins" else None,
             )
         except Exception as exc:
             pwndbg_err = str(exc)
@@ -762,9 +769,11 @@ def inspect_heap(
         return out_sum
 
     if view == "bins":
+        req_list = norm_bin_types if norm_bin_types is not None else list(nosym.CANONICAL_BIN_TYPES)
+        req_types = set(req_list)
         if pwndbg_ready:
             try:
-                res = _heap_bins(allocator, glibc_ver, bin_types=bin_types)
+                res = _heap_bins(allocator, glibc_ver, bin_types=req_list)
                 res["mode"] = "symbolic"
                 if tcache_meta and tcache_meta.get("anomalies"):
                     res["tcache_anomalies"] = tcache_meta["anomalies"]
@@ -773,7 +782,6 @@ def inspect_heap(
                 pwndbg_err = str(exc)
         if arena_nosym is not None:
             bins_combined: dict[str, Any] = {}
-            req_types = set(bin_types) if bin_types else {"tcache", "fastbins", "unsortedbin", "smallbins", "largebins"}
             if "tcache" in req_types:
                 bins_combined["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
             for k, v in (arena_nosym.get("bins") or {}).items():
@@ -789,15 +797,17 @@ def inspect_heap(
                 "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             }
         # Partial fallback: still return tcache bins without failing!
-        return {
+        partial_bins: dict[str, Any] = {}
+        if "tcache" in req_types:
+            partial_bins["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
+        unavailable = [name for name in req_list if name != "tcache"]
+        out_partial: dict[str, Any] = {
             "supported": True,
             "initialized": heap_region is not None,
             "mode": "heuristic_nosym",
             "partial": True,
             "glibc_version": glibc_ver,
-            "bins": {
-                "tcache": tcache_meta.get("bins", []) if tcache_meta else [],
-            },
+            "bins": partial_bins,
             "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             "hint": (
                 "libc is stripped so main_arena bins (fast/unsorted/small/large) could not be resolved; "
@@ -805,6 +815,9 @@ def inspect_heap(
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
         }
+        if unavailable:
+            out_partial["unavailable_bin_types"] = unavailable
+        return out_partial
 
     return {"supported": True, "error": f"Unknown heap view: {view!r}"}
 
@@ -879,8 +892,10 @@ def _heap_bins(
     glibc_ver: str | None,
     bin_types: list[str] | None = None,
 ) -> dict[str, Any]:
+    from agentic_pwndbg.bridge import heap_nosym as nosym
+
     arena = allocator.main_arena
-    requested = set(bin_types) if bin_types else {"tcache", "fastbins", "unsortedbin", "smallbins", "largebins"}
+    requested = set(nosym.normalize_bin_types(bin_types))
     getters = {
         "tcache": lambda: allocator.tcachebins(None),
         "fastbins": lambda: allocator.fastbins(arena.address),
@@ -1000,17 +1015,27 @@ def _heap_chunk_at(allocator: Any, addr: int) -> dict[str, Any]:
 
 
 def get_libc_info() -> dict[str, Any]:
-    """Return structured info about the loaded libc (path, version, base, key symbols)."""
+    """Return structured info about the loaded libc (path, version, base, key symbols).
+
+    Symbol offsets are read from the loaded libc ELF's dynsym/symtab so resolution
+    stays scoped to the session's libc instead of GDB's global (weak) symbol lookup.
+    """
     mappings = get_vmmap()
     bases = get_bases(mappings)
     libc_base = bases.get("libc")
     libc_path = None
+    libc_start = None
+    libc_end = None
     for m in mappings:
         obj = m.get("objfile") or ""
         name = obj.rsplit("/", 1)[-1]
         if name.startswith(("libc.so", "libc-")):
-            libc_path = obj
-            break
+            if libc_path is None:
+                libc_path = obj
+            start = int(m["start"])
+            end = int(m["end"])
+            libc_start = start if libc_start is None else min(libc_start, start)
+            libc_end = end if libc_end is None else max(libc_end, end)
 
     version = None
     if HAS_PWNDBG and pwndbg_libc is not None:
@@ -1021,37 +1046,75 @@ def get_libc_info() -> dict[str, Any]:
         except Exception:
             pass
 
-    symbols: dict[str, Any] = {}
-    if fb.is_process_alive():
-        for sym in ("puts", "printf", "system", "read", "write", "malloc", "free", "execve", "exit"):
-            try:
-                val = gdb.parse_and_eval(f"&{sym}")
-                addr = int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
-                entry: dict[str, Any] = {"addr": hex(addr)}
-                if libc_base is not None and addr >= libc_base:
-                    entry["offset"] = hex(addr - libc_base)
-                symbols[sym] = entry
-            except Exception:
-                continue
+    elf = None
+    if libc_path:
+        clean_path = libc_path
+        if clean_path.endswith(" (deleted)"):
+            clean_path = clean_path[: -len(" (deleted)")]
+        try:
+            elf = ElfFile.from_path(clean_path)
+        except Exception:
+            elf = None
 
-        # Locate "/bin/sh" string in libc if mapped
-        if libc_base is not None:
-            try:
-                sh_res = search_memory(b"/bin/sh\x00", mapping_filter="libc", limit=1)
-                if sh_res.get("hits"):
-                    hit_addr = int(sh_res["hits"][0]["addr"], 16)
-                    symbols["/bin/sh"] = {
-                        "addr": hex(hit_addr),
-                        "offset": hex(hit_addr - libc_base),
-                    }
-            except Exception:
-                pass
+    symbols: dict[str, Any] = {}
+    resolution_parts: set[str] = set()
+    for sym in ("puts", "printf", "system", "read", "write", "malloc", "free", "execve", "exit"):
+        handled = False
+        if elf is not None:
+            elf_sym = elf.resolve_symbol(sym)
+            if elf_sym is not None:
+                entry: dict[str, Any] = {"offset": hex(elf_sym.value), "source": elf_sym.source}
+                if libc_base is not None:
+                    entry["addr"] = hex(libc_base + elf_sym.value)
+                symbols[sym] = entry
+                resolution_parts.add("elf")
+                handled = True
+        if handled:
+            continue
+        if not fb.is_process_alive():
+            continue
+        try:
+            val = gdb.parse_and_eval(f"&{sym}")
+            addr = int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
+        except Exception:
+            continue
+        # Never let a global weak symbol resolve into ld.so or another module.
+        if libc_start is not None and libc_end is not None and not (libc_start <= addr < libc_end):
+            continue
+        entry = {"addr": hex(addr), "source": "gdb_fallback"}
+        if libc_base is not None and addr >= libc_base:
+            entry["offset"] = hex(addr - libc_base)
+        symbols[sym] = entry
+        resolution_parts.add("gdb_fallback")
+
+    # Locate "/bin/sh" string in libc if mapped
+    if libc_base is not None and fb.is_process_alive():
+        try:
+            sh_res = search_memory(b"/bin/sh\x00", mapping_filter="libc", limit=1)
+            if sh_res.get("hits"):
+                hit_addr = int(sh_res["hits"][0]["addr"], 16)
+                symbols["/bin/sh"] = {
+                    "addr": hex(hit_addr),
+                    "offset": hex(hit_addr - libc_base),
+                }
+        except Exception:
+            pass
+
+    if not resolution_parts:
+        symbol_resolution = "unavailable"
+    elif resolution_parts == {"elf"}:
+        symbol_resolution = "elf"
+    elif resolution_parts == {"gdb_fallback"}:
+        symbol_resolution = "gdb_fallback"
+    else:
+        symbol_resolution = "elf+gdb_fallback"
 
     return {
         "loaded": libc_base is not None,
         "path": libc_path,
         "version": version,
         "base": hex(libc_base) if libc_base is not None else None,
+        "symbol_resolution": symbol_resolution,
         "symbols": symbols,
     }
 
