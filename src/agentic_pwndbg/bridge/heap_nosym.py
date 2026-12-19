@@ -44,6 +44,32 @@ def _read_header(
     return int.from_bytes(data[:ptrsize], endian), int.from_bytes(data[ptrsize:], endian)
 
 
+def find_effective_heap_start(
+    read_memory: _ReadMemory,
+    heap_start: int,
+    heap_end: int,
+    *,
+    vma_starts: list[int] | None = None,
+    ptrsize: int = 8,
+    endian: str = "little",
+    max_pages: int = 16,
+) -> int:
+    """Find the first plausible chunk header across heap mapping boundaries."""
+    alignment = 2 * ptrsize
+    pages = range(heap_start + 0x1000, min(heap_start + (max_pages + 1) * 0x1000, heap_end), 0x1000)
+    candidates = dict.fromkeys((heap_start, *(vma_starts or ()), *pages))
+    for addr in candidates:
+        if not heap_start <= addr <= heap_end - alignment:
+            continue
+        header = _read_header(read_memory, addr, ptrsize, endian)
+        if header is None:
+            continue
+        size = header[1] & ~_CHUNK_FLAGS
+        if size >= alignment and not size % alignment and addr + size <= heap_end:
+            return addr
+    return heap_start
+
+
 def detect_tcache_struct(
     read_memory: _ReadMemory,
     heap_start: int,
@@ -52,6 +78,8 @@ def detect_tcache_struct(
     glibc_version: str | None = None,
     ptrsize: int = 8,
     endian: str = "little",
+    vma_starts: list[int] | None = None,
+    start_addr: int | None = None,
 ) -> dict[str, Any] | None:
     """Recognize a first heap allocation sized like a 64-bin tcache."""
     version = parse_glibc_minor(glibc_version)
@@ -64,25 +92,36 @@ def detect_tcache_struct(
         (_NUM_BINS * (width + ptrsize) + ptrsize + alignment - 1) & -alignment: width
         for width in (1, 2)
     }
-    for addr in range(heap_start, min(heap_start + 64, heap_end - alignment + 1), alignment):
-        header = _read_header(read_memory, addr, ptrsize, endian)
-        if header is None:
-            return None
-        if header == (0, 0):
+    if start_addr is None:
+        effective_start = find_effective_heap_start(
+            read_memory, heap_start, heap_end, vma_starts=vma_starts, ptrsize=ptrsize, endian=endian
+        )
+        # An allocation can start a few alignment words into the first mapping.
+        starts = (heap_start, effective_start) if effective_start != heap_start else (heap_start,)
+    else:
+        starts = (start_addr,)
+    for base in starts:
+        if base < heap_start:
             continue
-        size_field = header[1]
-        real_size = size_field & ~_CHUNK_FLAGS
-        count_width = sizes.get(real_size)
-        if count_width is None or size_field & 2 or addr + real_size > heap_end:
-            return None
-        return {
-            "chunk_addr": addr,
-            "struct_addr": addr + alignment,
-            "chunk_size": real_size,
-            "num_bins": _NUM_BINS,
-            "count_width": count_width,
-            "safe_linking": version is not None and version >= (2, 32),
-        }
+        for addr in range(base, min(base + 64, heap_end - alignment + 1), alignment):
+            header = _read_header(read_memory, addr, ptrsize, endian)
+            if header is None:
+                break
+            if header == (0, 0):
+                continue
+            size_field = header[1]
+            real_size = size_field & ~_CHUNK_FLAGS
+            count_width = sizes.get(real_size)
+            if count_width is None or size_field & 2 or addr + real_size > heap_end:
+                break
+            return {
+                "chunk_addr": addr,
+                "struct_addr": addr + alignment,
+                "chunk_size": real_size,
+                "num_bins": _NUM_BINS,
+                "count_width": count_width,
+                "safe_linking": version is not None and version >= (2, 32),
+            }
     return None
 
 
@@ -100,6 +139,18 @@ def _next_entry(
     return decoded if safe_linking else raw_next
 
 
+def _tcache_key_fields(
+    key: int, struct_addr: int | None, version: tuple[int, int] | None
+) -> dict[str, Any]:
+    if version is not None and version >= (2, 34):
+        return {"key": hex(key), "key_type": "random_tcache_key", "key_nonzero": bool(key)}
+    return {
+        "key": hex(key),
+        "key_type": "tcache_struct_ptr",
+        "key_matches_tcache": key == struct_addr,
+    }
+
+
 def inspect_tcache(
     read_memory: _ReadMemory,
     heap_start: int,
@@ -110,6 +161,8 @@ def inspect_tcache(
     endian: str = "little",
     include_empty: bool = False,
     max_chain: int = 16,
+    vma_starts: list[int] | None = None,
+    start_addr: int | None = None,
 ) -> dict[str, Any]:
     """Read tcache bins and report inconsistencies in the captured metadata."""
     result: dict[str, Any] = {"found": False, "bins": [], "anomalies": [], "entry_map": {}}
@@ -120,6 +173,8 @@ def inspect_tcache(
         glibc_version=glibc_version,
         ptrsize=ptrsize,
         endian=endian,
+        vma_starts=vma_starts,
+        start_addr=start_addr,
     )
     if layout is None:
         return result
@@ -168,10 +223,9 @@ def inspect_tcache(
 
             raw_next, key = words
             next_decoded = _next_entry(curr, raw_next, safe_linking, heap_start, heap_end)
-            key_matches = key == struct_addr
             # The second word became a key in 2.29 and a random value in 2.34.
             if version is None or version >= (2, 29):
-                if key == 0 or (version is not None and version < (2, 34) and not key_matches):
+                if key == 0 or (version is not None and version < (2, 34) and key != struct_addr):
                     anomalies.append({"type": "key_mismatch", **entry, "key": hex(key)})
             entry_map[address] = {**bin_info, "position": len(chain)}
             chain.append(
@@ -179,8 +233,7 @@ def inspect_tcache(
                     "addr": address,
                     "next_raw": hex(raw_next),
                     "next_decoded": hex(next_decoded),
-                    "key": hex(key),
-                    "key_matches_tcache": key_matches,
+                    **_tcache_key_fields(key, struct_addr, version),
                 }
             )
             visited.add(curr)
@@ -308,14 +361,20 @@ def walk_heap_chunks(
     endian: str = "little",
     tcache_info: dict[str, Any] | None = None,
     max_scan: int = 1024,
+    vma_starts: list[int] | None = None,
 ) -> dict[str, Any]:
     """Walk a bounded range of adjacent ptmalloc chunks and return one page."""
     info = tcache_info or {}
     struct_chunk = _as_int(info["chunk_addr"]) if info.get("chunk_addr") is not None else None
     tcache_index = tcache_user_addr_map(info)
-    addr = start_addr if start_addr is not None else heap_start
-    if start_addr is None and struct_chunk is not None and heap_start <= struct_chunk < heap_end:
-        addr = struct_chunk
+    effective_start = heap_start
+    if start_addr is None:
+        effective_start = find_effective_heap_start(
+            read_memory, heap_start, heap_end, vma_starts=vma_starts, ptrsize=ptrsize, endian=endian
+        )
+        if struct_chunk is not None and heap_start <= struct_chunk < heap_end:
+            effective_start = struct_chunk
+    addr = start_addr if start_addr is not None else effective_start
     out: list[dict[str, Any]] = []
     scanned = 0
     alignment = 2 * ptrsize
@@ -339,7 +398,7 @@ def walk_heap_chunks(
         scanned += 1
         addr = next_addr
 
-    return {
+    result = {
         "mode": "heuristic_nosym",
         "heap_start": hex(heap_start),
         "heap_end": hex(heap_end),
@@ -348,6 +407,9 @@ def walk_heap_chunks(
         "total_scanned": scanned,
         "chunks": out,
     }
+    if effective_start != heap_start:
+        result["effective_heap_start"] = hex(effective_start)
+    return result
 
 
 def inspect_chunk_at(
@@ -360,6 +422,7 @@ def inspect_chunk_at(
     endian: str = "little",
     tcache_info: dict[str, Any] | None = None,
     safe_linking: bool = False,
+    glibc_version: str | None = None,
 ) -> dict[str, Any]:
     """Inspect a chunk header and its first 32 payload bytes."""
     info = tcache_info or {}
@@ -405,16 +468,134 @@ def inspect_chunk_at(
         fd_raw=hex(fd) if fd is not None else None,
         fd_decoded=hex(decoded) if decoded is not None else None,
         bk=hex(second) if second is not None else None,
-        key=hex(second) if is_tcache and second is not None else None,
-        key_matches_tcache=(
-            second == _as_int(struct_addr)
-            if is_tcache and second is not None and struct_addr is not None
-            else None
-        ),
         user_data_hex=data.hex(),
         user_data_ascii="".join(chr(byte) if 32 <= byte < 127 else "." for byte in data),
     )
+    if is_tcache and second is not None:
+        chunk.update(
+            _tcache_key_fields(
+                second,
+                _as_int(struct_addr) if struct_addr is not None else None,
+                parse_glibc_minor(glibc_version),
+            )
+        )
+    else:
+        chunk.update(key=None, key_matches_tcache=None)
     return chunk
+
+
+def _walk_bin_chain(
+    read_memory: _ReadMemory,
+    head: int,
+    link_offset: int,
+    sentinel: int,
+    max_chain: int,
+    ptrsize: int,
+    endian: str,
+    *,
+    safe_linking: bool = False,
+) -> list[str]:
+    chain: list[str] = []
+    visited: set[int] = set()
+    curr = head
+    while curr and curr != sentinel and curr not in visited and len(chain) < max_chain:
+        link_addr = curr + link_offset
+        data = _read(read_memory, link_addr, ptrsize)
+        if data is None:
+            break
+        chain.append(hex(curr))
+        visited.add(curr)
+        link = int.from_bytes(data, endian)
+        curr = safe_link_decode(link_addr, link) if safe_linking else link
+    return chain
+
+
+def inspect_arena_bins(
+    read_memory: _ReadMemory,
+    main_arena_addr: int,
+    *,
+    glibc_version: str | None = None,
+    ptrsize: int = 8,
+    endian: str = "little",
+    bin_types: list[str] | None = None,
+    max_chain: int = 24,
+) -> dict[str, Any]:
+    """Read main_arena metadata using the ptmalloc layout for the given glibc version."""
+    version = parse_glibc_minor(glibc_version)
+    alignment = 2 * ptrsize
+    # have_fastchunks follows the two ints in glibc 2.27 and later.
+    state_offset = 12 if version is None or version >= (2, 27) else 8
+    fastbins_addr = main_arena_addr + (state_offset + ptrsize - 1) // ptrsize * ptrsize
+    top_addr_slot = fastbins_addr + 10 * ptrsize
+    bins_addr = top_addr_slot + alignment
+    bins: dict[str, dict[str, Any]] = {
+        name: {} for name in ("fastbins", "unsortedbin", "smallbins", "largebins")
+    }
+    requested = set(bin_types) if bin_types else set(bins)
+
+    top_addr, last_remainder = _read_header(read_memory, top_addr_slot, ptrsize, endian) or (0, 0)
+    top_header = _read_header(read_memory, top_addr, ptrsize, endian) if top_addr else None
+    top_chunk = (
+        {"addr": hex(top_addr), "size": hex(top_header[1] & ~_CHUNK_FLAGS)}
+        if top_header is not None
+        else None
+    )
+
+    if "fastbins" in requested:
+        safe_linking = version is not None and version >= (2, 32)
+        for idx in range(10):
+            slot = _read(read_memory, fastbins_addr + idx * ptrsize, ptrsize)
+            head = int.from_bytes(slot, endian) if slot is not None else 0
+            if head:
+                chain = _walk_bin_chain(
+                    read_memory,
+                    head,
+                    alignment,
+                    0,
+                    max_chain,
+                    ptrsize,
+                    endian,
+                    safe_linking=safe_linking,
+                )
+                bins["fastbins"][hex((idx + 2) * alignment)] = {"fd_chain": chain}
+
+    # The fake chunk header for each free list starts two words before its fd slot.
+    for name, indices in (
+        ("unsortedbin", range(1, 2)),
+        ("smallbins", range(2, 64)),
+        ("largebins", range(64, 127)),
+    ):
+        if name not in requested:
+            continue
+        for idx in indices:
+            fd_addr = bins_addr + (idx - 1) * alignment
+            sentinel = fd_addr - alignment
+            heads = _read_header(read_memory, fd_addr, ptrsize, endian)
+            if heads is None or all(head in (0, sentinel) for head in heads):
+                continue
+            fd, bk = heads
+            if name == "unsortedbin":
+                label = "all"
+            elif name == "smallbins":
+                label = hex(idx * alignment)
+            else:
+                label = hex(idx)
+            bins[name][label] = {
+                "fd_chain": _walk_bin_chain(
+                    read_memory, fd, alignment, sentinel, max_chain, ptrsize, endian
+                ),
+                "bk_chain": _walk_bin_chain(
+                    read_memory, bk, alignment + ptrsize, sentinel, max_chain, ptrsize, endian
+                ),
+            }
+
+    return {
+        "main_arena": hex(main_arena_addr),
+        "top_chunk": top_chunk,
+        "last_remainder": hex(last_remainder) if last_remainder else None,
+        "non_empty_bins": {name: len(entries) for name, entries in bins.items()},
+        "bins": bins,
+    }
 
 
 def diff_heap_snapshots(old_snap: dict[str, Any], new_snap: dict[str, Any]) -> dict[str, Any]:

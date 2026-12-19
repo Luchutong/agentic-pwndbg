@@ -71,8 +71,9 @@ def _resolve_launch_spec(
                     break
         return binary, real_target, raw_args, eff_lib_path, binary, None
 
-    # Case 3: Normal direct binary launch
-    return binary, target_binary or binary, raw_args, eff_lib_path, None, None
+    # Case 3: Normal direct binary launch (`target_binary` alone also works cleanly)
+    effective_binary = binary or target_binary
+    return effective_binary, effective_binary, raw_args, eff_lib_path, None, loader_match_info
 
 
 def _eval_data_expr(expr: str, scenario_vars: dict[str, Any]) -> bytes:
@@ -119,12 +120,40 @@ def _eval_data_expr(expr: str, scenario_vars: dict[str, Any]) -> bytes:
     raise TypeError(f"data_expr must evaluate to bytes or str, got {type(result).__name__}")
 
 
+def _normalize_extract_rules(spec: Any) -> list[tuple[str, dict[str, Any]]]:
+    """Accept dict-of-rules, single `{name, ...}` dict, or list of `{name, ...}` dicts."""
+    if isinstance(spec, list):
+        rules: list[tuple[str, dict[str, Any]]] = []
+        for idx, item in enumerate(spec):
+            if not isinstance(item, dict) or not item.get("name"):
+                raise ValueError(
+                    f"extract list item #{idx} must be an object with a 'name' field, e.g. {{'name': 'leak', 'regex': '...'}}"
+                )
+            rules.append((str(item["name"]), item))
+        return rules
+    if isinstance(spec, dict):
+        if "name" in spec and isinstance(spec["name"], str):
+            return [(spec["name"], spec)]
+        rules = []
+        for k, v in spec.items():
+            if not isinstance(v, dict):
+                raise ValueError(
+                    f"extract entry {k!r} must be a rule object (e.g. {{'{k}': {{'regex': '...', 'group': 1, 'type': 'str'}}}}) "
+                    "or use single-rule form {{'name': 'var', 'regex': '...'}}"
+                )
+            rules.append((str(k), v))
+        return rules
+    raise ValueError(
+        "Invalid 'extract' spec: expected {'var_name': {rule}}, {'name': 'var_name', ...}, or [{'name': 'var_name', ...}]"
+    )
+
+
 def _extract_scenario_vars(
-    spec: dict[str, Any],
+    spec: Any,
     step_result: dict[str, Any],
     scenario_vars: dict[str, Any],
 ) -> dict[str, Any]:
-    """Extract variables from a step's lossless stdout (`stdout_b64`) or text preview into `scenario_vars`."""
+    """Extract variables from a step's lossless stdout (`stdout_b64`) or eval results into `scenario_vars`."""
     extracted: dict[str, Any] = {}
     raw_bytes = b""
     if step_result.get("stdout_b64"):
@@ -133,9 +162,7 @@ def _extract_scenario_vars(
         except Exception:
             raw_bytes = b""
 
-    for var_name, rule in spec.items():
-        if not isinstance(rule, dict):
-            continue
+    for var_name, rule in _normalize_extract_rules(spec):
         dtype = str(rule.get("type") or "str")
         raw_val: bytes | str | None = None
 
@@ -231,6 +258,11 @@ class SessionManager:
             libc_path=libc_path,
             args=args,
         )
+
+        if mode == "launch" and not launch_binary:
+            raise ValueError(
+                "'binary' (or 'target_binary') is required for mode='launch'"
+            )
 
         # Resolve relative target_binary against cwd when provided
         resolved_target = real_target
@@ -329,6 +361,24 @@ class SessionManager:
                 profile["checksec"] = target_elf_info["checksec"]
             profile["target_elf"] = target_elf_info
 
+        warnings: list[str] = []
+        requested_custom_libc = bool(libc_path or library_path)
+        libc_override_applied = bool(launched_via_loader) if requested_custom_libc else None
+        if requested_custom_libc and not launched_via_loader:
+            requested_src = libc_path or library_path
+            warnings.append(
+                f"Custom libc/library_path ({requested_src!r}) was NOT applied because no compatible "
+                "ld-linux loader was found; the target will run with the host system libc instead. "
+                "Pass `ld_path` explicitly or place a matching loader alongside libc.so.6."
+            )
+            if glibc_compat is not None:
+                glibc_compat = dict(glibc_compat)
+                glibc_compat["applied"] = False
+                glibc_compat["warnings"] = list(glibc_compat.get("warnings") or []) + [warnings[-1]]
+        elif requested_custom_libc and glibc_compat is not None:
+            glibc_compat = dict(glibc_compat)
+            glibc_compat["applied"] = True
+
         out: dict[str, Any] = {
             "ok": True,
             "session_id": session.session_id,
@@ -341,10 +391,14 @@ class SessionManager:
             "inferior_pid": init_res.get("inferior_pid"),
             "profile": profile,
         }
+        if libc_override_applied is not None:
+            out["libc_override_applied"] = libc_override_applied
         if loader_match_info is not None:
             out["auto_matched_loader"] = loader_match_info
         if glibc_compat is not None:
             out["glibc_compatibility"] = glibc_compat
+        if warnings:
+            out["warnings"] = warnings
         return out
 
     def io_interact(
@@ -512,6 +566,8 @@ class SessionManager:
             }
 
         scenario_vars: dict[str, Any] = dict(initial_vars or {})
+        step_outputs: dict[int, bytes] = {}
+        last_output_step: tuple[int, bytes] | None = None
         results: list[dict[str, Any]] = []
         all_ok = True
 
@@ -532,7 +588,23 @@ class SessionManager:
             op = str(raw_step["op"])
             try:
                 session = self.get_session(session_id)
-                res = self._exec_scenario_step(session, session_id, op, raw_step, scenario_vars)
+                res = self._exec_scenario_step(
+                    session,
+                    session_id,
+                    op,
+                    raw_step,
+                    scenario_vars,
+                    step_outputs=step_outputs,
+                    last_output_step=last_output_step,
+                )
+                if res.get("stdout_b64"):
+                    try:
+                        step_bytes = base64.b64decode(res["stdout_b64"])
+                    except Exception:
+                        step_bytes = b""
+                    if step_bytes:
+                        step_outputs[idx] = step_bytes
+                        last_output_step = (idx, step_bytes)
                 if raw_step.get("extract") and res.get("ok", True):
                     extracted = _extract_scenario_vars(raw_step["extract"], res, scenario_vars)
                     res["extracted"] = extracted
@@ -587,6 +659,9 @@ class SessionManager:
         op: str,
         step: dict[str, Any],
         scenario_vars: dict[str, Any],
+        *,
+        step_outputs: dict[int, bytes] | None = None,
+        last_output_step: tuple[int, bytes] | None = None,
     ) -> dict[str, Any]:
         if op in (
             "run",
@@ -690,23 +765,93 @@ class SessionManager:
             )
             return {"ok": True, **delta}
         if op == "assert_output":
-            delta = session.io.read_delta(
-                timeout_ms=int(step.get("timeout_ms") or 100),
-                max_bytes=int(step.get("max_bytes") or 16384),
-            )
-            raw = base64.b64decode(delta["stdout_b64"]) if delta.get("stdout_b64") else b""
+            step_outputs = step_outputs or {}
+            source = "pty_delta"
+            raw = b""
+            extra_io: dict[str, Any] = {}
+
+            if step.get("step") is not None:
+                target_idx = int(step["step"])
+                raw = step_outputs.get(target_idx, b"")
+                source = f"step_{target_idx}"
+            else:
+                if step.get("auto_continue"):
+                    cont = session.call(
+                        protocol.METHOD_RUN,
+                        {"action": "continue", "profile": "minimal"},
+                        timeout_ms=int(step.get("timeout_ms") or 3000),
+                        interrupt_on_timeout=True,
+                        until_output=step.get("contains"),
+                        until_output_regex=step.get("regex"),
+                        until_idle_ms=int(step["until_idle_ms"]) if step.get("until_idle_ms") is not None else 150,
+                    )
+                    raw = base64.b64decode(cont["stdout_b64"]) if cont.get("stdout_b64") else b""
+                    source = "auto_continue"
+                    extra_io = {
+                        "stdout_b64": cont.get("stdout_b64", ""),
+                        "stdout_text_preview": cont.get("stdout_text_preview", ""),
+                    }
+                else:
+                    delta = session.io.read_delta(
+                        timeout_ms=int(step.get("timeout_ms") or 100),
+                        max_bytes=int(step.get("max_bytes") or 16384),
+                    )
+                    raw = base64.b64decode(delta["stdout_b64"]) if delta.get("stdout_b64") else b""
+                    extra_io = delta
+                    if not raw and last_output_step is not None:
+                        source = f"step_{last_output_step[0]}"
+                        raw = last_output_step[1]
+                        extra_io = {
+                            "stdout_b64": base64.b64encode(raw).decode("ascii"),
+                            "stdout_len": len(raw),
+                        }
+
             passed = True
             if step.get("contains") is not None:
                 passed = str(step["contains"]).encode("utf-8") in raw
             elif step.get("regex") is not None:
                 passed = bool(re.search(str(step["regex"]).encode("utf-8"), raw, re.DOTALL))
-            return {"ok": passed, "assertion": "assert_output", "passed": passed, **delta}
+            return {"ok": passed, "assertion": "assert_output", "source": source, "passed": passed, **extra_io}
         if op == "assert_expr":
-            expr = str(step.get("expression") or "")
+            expr = str(step.get("expression") or "").strip()
             if not expr:
                 raise ValueError("'assert_expr' requires 'expression'")
-            ev = session.call(protocol.METHOD_EVAL_BATCH, {"expressions": [expr]})
-            item = (ev.get("results") or {}).get(expr) or {}
+            # Substitute known scalar `scenario_vars` cleanly, and support pure-Python var expressions directly
+            has_gdb_syntax = bool(
+                re.search(r"[\$&]|->|\b(u64|u32|i64|ptr_at|cstr|bytes_at|sym)\s*\(", expr)
+            )
+            if not has_gdb_syntax and scenario_vars:
+                try:
+                    py_env = {
+                        "__builtins__": {"int": int, "len": len, "str": str, "bool": bool, "hex": hex},
+                        **scenario_vars,
+                    }
+                    py_val = eval(expr, py_env, py_env)  # noqa: S307
+                    if "equals" in step:
+                        expected = step["equals"]
+                        if isinstance(expected, str) and expected.startswith("0x"):
+                            expected = int(expected, 16)
+                        passed = py_val == expected
+                    else:
+                        passed = bool(py_val)
+                    return {
+                        "ok": passed,
+                        "assertion": "assert_expr",
+                        "source": "scenario_vars",
+                        "passed": passed,
+                        "actual": {"ok": True, "value": py_val},
+                    }
+                except Exception:
+                    pass
+
+            # Substitute integer scenario_vars into GDB expression (word-boundary safe)
+            gdb_expr = expr
+            for vname, vval in scenario_vars.items():
+                if isinstance(vval, int):
+                    gdb_expr = re.sub(rf"\b{re.escape(vname)}\b", hex(vval), gdb_expr)
+
+            ev = session.call(protocol.METHOD_EVAL_BATCH, {"expressions": [gdb_expr]})
+            item = (ev.get("results") or {}).get(gdb_expr) or {}
             actual = item.get("int", item.get("value"))
             if "equals" in step:
                 expected = step["equals"]
@@ -715,7 +860,7 @@ class SessionManager:
                 passed = bool(item.get("ok")) and actual == expected
             else:
                 passed = bool(item.get("ok")) and bool(actual)
-            return {"ok": passed, "assertion": "assert_expr", "passed": passed, "actual": item}
+            return {"ok": passed, "assertion": "assert_expr", "source": "gdb", "passed": passed, "actual": item}
         if op == "assert_mem":
             addr = step.get("address")
             expected_hex = step.get("equals_hex")
@@ -786,6 +931,8 @@ class SessionManager:
                     "offset": int(step.get("offset") or 0),
                     "main_arena_addr": step.get("main_arena_addr"),
                     "symbol_files": step.get("symbol_files"),
+                    "heap_start": step.get("heap_start"),
+                    "heap_end": step.get("heap_end"),
                     "save_snapshot": step.get("save_snapshot"),
                     "diff_from": step.get("diff_from"),
                     "table_count": int(step.get("table_count") or 16),

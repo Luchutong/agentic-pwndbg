@@ -279,6 +279,11 @@ def test_v03_until_output_auto_continue_scenario_vars_and_eval_helpers(
                 "u64(&notebook)",
                 "ptr_at('notebook', 0)",
                 "cstr(*(void**)&notebook)",
+                "u64(notebook[0])",
+                "u64(ptr_at('notebook', 0))",
+                "ptr_at('notebook', 0) + 0x18",
+                "bytes_at(ptr_at('notebook', 0), 6)",
+                "cstr(ptr_at('notebook', 0))",
             ]
         },
     )
@@ -286,3 +291,89 @@ def test_v03_until_output_auto_continue_scenario_vars_and_eval_helpers(
     assert ev["results"]["u64(&notebook)"]["ok"] is True
     assert ev["results"]["ptr_at('notebook', 0)"]["ok"] is True
     assert ev["results"]["cstr(*(void**)&notebook)"]["value"] == "NOTE_A"
+    assert ev["results"]["u64(notebook[0])"]["ok"] is True
+    assert ev["results"]["u64(ptr_at('notebook', 0))"]["int"] == ev["results"]["u64(notebook[0])"]["int"]
+    base_ptr = ev["results"]["ptr_at('notebook', 0)"]["int"]
+    assert ev["results"]["ptr_at('notebook', 0) + 0x18"]["int"] == base_ptr + 0x18
+    assert ev["results"]["bytes_at(ptr_at('notebook', 0), 6)"]["ascii"] == "NOTE_A"
+    assert ev["results"]["cstr(ptr_at('notebook', 0))"]["value"] == "NOTE_A"
+
+
+def test_v031_regressions_target_binary_vmmap_assert_output_vars_and_idle(
+    manager: SessionManager,
+    tmp_path: Path,
+) -> None:
+    target = str(BIN_DIR / "target_ezheap")
+
+    # 1. Passing target_binary alone (without binary= or ld_path=) must load the binary properly
+    started = manager.create_session(target_binary=target, gdbinit_mode="pwndbg_only")
+    assert started["ok"] is True
+    assert started["profile"]["binary"] is not None
+    assert Path(started["profile"]["binary"]).name == "target_ezheap"
+    sid = started["session_id"]
+    session = manager.get_session(sid)
+
+    # 2. vmmap filter="heap" must match ONLY [heap] even when binary name contains "ezheap"
+    session.call(
+        protocol.METHOD_RUN,
+        {"action": "run", "profile": "minimal"},
+        timeout_ms=8000,
+        interrupt_on_timeout=True,
+        until_output="PROMPT> ",
+    )
+    vm_heap = session.call(protocol.METHOD_INSPECT_LAYOUT, {"view": "vmmap", "filter": "heap"})
+    assert vm_heap["ok"] is True
+    assert vm_heap["returned"] >= 1
+    assert all(m["objfile"] == "[heap]" for m in vm_heap["mappings"])
+
+    # 3. until_idle_ms must stop promptly even when inferior is already idle with zero new output
+    idle_res = session.call(
+        protocol.METHOD_RUN,
+        {"action": "continue", "profile": "minimal"},
+        timeout_ms=4000,
+        interrupt_on_timeout=True,
+        until_idle_ms=200,
+    )
+    assert idle_res["ok"] is True
+    assert idle_res.get("until_matched") == "until_idle_ms"
+    assert not idle_res.get("timed_out", False)
+
+    # 4. Scenario: single-object extract {name, regex}, list extract, assert_output reusing previous step,
+    #    and assert_expr using scenario_vars (both pure-Python and GDB+var substitution)
+    scen = manager.run_scenario(
+        sid,
+        [
+            {"op": "restart", "start_action": "none"},
+            {
+                "op": "run",
+                "until_output": "PROMPT> ",
+                "timeout_ms": 8000,
+                "extract": {"name": "leak", "regex": r"LEAK=(0x[0-9a-fA-F]+)", "group": 1, "type": "hex_int"},
+            },
+            {"op": "assert_output", "contains": "PROMPT> "},
+            {"op": "assert_output", "step": 1, "contains": "LEAK="},
+            {"op": "assert_expr", "expression": "a == 5"},
+            {"op": "assert_expr", "expression": "u64(leak) != 0"},
+        ],
+        initial_vars={"a": 5},
+    )
+    assert scen["ok"] is True
+    assert scen["results"][2]["passed"] is True
+    assert scen["results"][3]["passed"] is True
+    assert scen["results"][4]["passed"] is True
+    assert scen["results"][5]["passed"] is True
+
+    # 5. Unmatched libc_path (fake unmatched version in empty temp dir) must emit warning & libc_override_applied=False
+    fake_libc = tmp_path / "glibc-2.99-fake" / "libc.so.6"
+    fake_libc.parent.mkdir(parents=True)
+    fake_libc.write_bytes(b"not-a-real-libc")
+    warn_start = manager.create_session(
+        binary=target,
+        libc_path=str(fake_libc),
+        gdbinit_mode="plain_gdb",
+    )
+    assert warn_start["ok"] is True
+    assert warn_start["launched_via_loader"] is False
+    assert warn_start["libc_override_applied"] is False
+    assert any("NOT applied" in w for w in warn_start.get("warnings", []))
+

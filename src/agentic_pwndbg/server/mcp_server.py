@@ -309,9 +309,10 @@ def create_mcp_server(
         name="debug_scenario",
         description=(
             "Execute a batch of ordered debugging/I/O steps server-side in 1 turn. Supports step variables via "
-            "`extract` (regex group or raw byte `slice` with `u64_le`/`hex_int`/`int`/`str`), computed payloads via "
-            "`data_expr` (e.g. `p64(leak - 0x2a0 + 0x920)`), assertions (`assert_expr`, `assert_mem`, `assert_output`), "
-            "and `until_output`/`until_idle_ms`/`auto_continue`."
+            "`extract` (formats: `{'var': {'regex': '...', 'group': 1, 'type': 'hex_int'|'str'|'u64_le'}}`, "
+            "`{'name': 'var', 'regex': '...'}`, or list `[{'name': 'var', ...}]`), computed payloads via "
+            "`data_expr` (`p64(leak + 0x10)`), assertions (`assert_expr` with scenario_vars or GDB exprs, `assert_mem`, "
+            "`assert_output` supporting `step: idx` or last step output), and `until_output`/`until_idle_ms`/`auto_continue`."
         ),
     )
     async def debug_scenario(
@@ -549,10 +550,10 @@ def create_mcp_server(
     @mcp.tool(
         name="inspect_heap",
         description=(
-            "GLibc heap inspector with automatic symbol-free fallback on stripped libc. Views: "
-            "`summary`, `tcache` (counts/entries/next/key + anomaly alerts like count=0 residual entry), "
-            "`bins`, `chunks`, `chunk_at` (with in_use/tcache_free/arena_free status), "
-            "`diff` (compare against `diff_from` snapshot), and `pointers` (scan a pointer table at `address` for aliases & dangling pointers)."
+            "GLibc heap inspector with multi-VMA symbol-free fallback and direct `main_arena_addr` bins parsing. "
+            "Views: `summary`, `tcache` (counts/entries/next/key + anomaly alerts), `bins`, `chunks`, `chunk_at`, "
+            "`diff` (compare against `diff_from` snapshot), and `pointers` (alias & dangling pointer scan). "
+            "Optional `heap_start`/`heap_end` override detected `[heap]` bounds."
         ),
     )
     async def inspect_heap(
@@ -564,6 +565,8 @@ def create_mcp_server(
         offset: int = 0,
         main_arena_addr: str | None = None,
         symbol_files: list[str] | None = None,
+        heap_start: str | None = None,
+        heap_end: str | None = None,
         save_snapshot: str | bool | None = None,
         diff_from: str | None = None,
         include_empty: bool = False,
@@ -583,6 +586,8 @@ def create_mcp_server(
                     "offset": offset,
                     "main_arena_addr": main_arena_addr,
                     "symbol_files": symbol_files,
+                    "heap_start": heap_start,
+                    "heap_end": heap_end,
                     "save_snapshot": save_snapshot,
                     "diff_from": diff_from,
                     "include_empty": include_empty,
@@ -597,9 +602,9 @@ def create_mcp_server(
     @mcp.tool(
         name="eval_batch",
         description=(
-            "Evaluate multiple C/GDB expressions or compact memory helpers (`u64(addr)`, `u32(addr)`, `i64(addr)`, "
-            "`ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`) in a single call. "
-            "Auto-infers untyped global pointer array indexing like `notebook[0]`."
+            "Evaluate multiple C/GDB expressions or composable Python memory helpers (`u64(addr)`, `u32(addr)`, "
+            "`i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, `sym('name')`), supporting arbitrary "
+            "nesting & arithmetic like `u64(notebook[0])`, `u64(ptr_at('notebook', 0) + 0x18)`, `bytes_at(ptr_at('notebook', 0), 8)`."
         ),
     )
     async def eval_batch(

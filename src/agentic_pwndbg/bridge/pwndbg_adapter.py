@@ -429,12 +429,27 @@ def get_got_plt(limit: int = 60, name_filter: str | None = None) -> dict[str, An
         return {"supported": False, "error": str(exc), "entries": []}
 
 
-def _find_heap_region(mappings: list[dict[str, Any]] | None = None) -> tuple[int, int] | None:
+def _find_heap_region(
+    mappings: list[dict[str, Any]] | None = None,
+) -> tuple[int, int, list[int]] | None:
+    """Find and merge all `[heap]` VMAs, preserving each sub-VMA start for leading-zero-page scanning."""
     mappings = mappings if mappings is not None else get_vmmap()
-    for m in mappings:
-        if (m.get("objfile") or "") == "[heap]":
-            return int(m["start"]), int(m["end"])
-    return None
+    heap_vmas = [m for m in mappings if (m.get("objfile") or "") == "[heap]"]
+    if not heap_vmas:
+        return None
+    heap_vmas.sort(key=lambda m: int(m["start"]))
+    # Group contiguous/adjacent [heap] VMAs and pick the largest merged span
+    groups: list[list[dict[str, Any]]] = []
+    for m in heap_vmas:
+        if not groups or int(m["start"]) > int(groups[-1][-1]["end"]):
+            groups.append([m])
+        else:
+            groups[-1].append(m)
+    best = max(groups, key=lambda g: int(g[-1]["end"]) - int(g[0]["start"]))
+    merged_start = int(best[0]["start"])
+    merged_end = int(best[-1]["end"])
+    vma_starts = [int(m["start"]) for m in best]
+    return merged_start, merged_end, vma_starts
 
 
 def _detect_glibc_version() -> str | None:
@@ -473,12 +488,14 @@ def inspect_heap(
     *,
     main_arena_addr: int | None = None,
     symbol_files: list[str] | None = None,
+    heap_start: int | None = None,
+    heap_end: int | None = None,
     include_empty: bool = False,
     table_count: int = 16,
     stride: int | None = None,
     field_offset: int = 0,
 ) -> dict[str, Any]:
-    """Structured GLibc ptmalloc heap inspection with automatic symbol-free fallback."""
+    """Structured GLibc ptmalloc heap inspection with multi-VMA symbol-free fallback & main_arena_addr support."""
     if not fb.is_process_alive():
         return {"supported": False, "error": "No live process"}
 
@@ -497,7 +514,18 @@ def inspect_heap(
     ptrsize = int(arch_info["ptrsize"])
     endian = str(arch_info["endian"])
     glibc_ver = _detect_glibc_version()
-    heap_region = _find_heap_region()
+    detected_region = _find_heap_region()
+    if heap_start is not None or heap_end is not None:
+        h_start = heap_start if heap_start is not None else (detected_region[0] if detected_region else None)
+        h_end = heap_end if heap_end is not None else (detected_region[1] if detected_region else (h_start + 0x21000 if h_start else None))
+        vma_starts = [h_start] if h_start is not None else []
+        if detected_region:
+            for vs in detected_region[2]:
+                if h_start is not None and h_end is not None and h_start <= vs < h_end and vs not in vma_starts:
+                    vma_starts.append(vs)
+        heap_region = (h_start, h_end, vma_starts) if h_start is not None and h_end is not None else None
+    else:
+        heap_region = detected_region
 
     # Dedicated views powered directly by symbol-free memory inspection (always work even on stripped libc!)
     if view == "tcache":
@@ -511,6 +539,7 @@ def inspect_heap(
             ptrsize=ptrsize,
             endian=endian,
             include_empty=include_empty,
+            vma_starts=heap_region[2],
         )
         return {"supported": True, "initialized": True, "glibc_version": glibc_ver, "tcache": tcache}
 
@@ -527,6 +556,7 @@ def inspect_heap(
                 glibc_version=glibc_ver,
                 ptrsize=ptrsize,
                 endian=endian,
+                vma_starts=heap_region[2],
             )
             walked = nosym.walk_heap_chunks(
                 _read_mem_bytes,
@@ -537,6 +567,7 @@ def inspect_heap(
                 ptrsize=ptrsize,
                 endian=endian,
                 tcache_info=tcache,
+                vma_starts=heap_region[2],
             )
             chunks_list = walked.get("chunks", [])
         table_res = nosym.scan_pointer_table(
@@ -583,6 +614,7 @@ def inspect_heap(
             glibc_version=glibc_ver,
             ptrsize=ptrsize,
             endian=endian,
+            vma_starts=heap_region[2],
         )
         if heap_region is not None
         else None
@@ -603,6 +635,7 @@ def inspect_heap(
                 endian=endian,
                 tcache_info=tcache_meta,
                 safe_linking=safe_link,
+                glibc_version=glibc_ver,
             )
             return {
                 "supported": True,
@@ -626,6 +659,7 @@ def inspect_heap(
                 ptrsize=ptrsize,
                 endian=endian,
                 tcache_info=tcache_meta,
+                vma_starts=heap_region[2],
             )
             return {
                 "supported": True,
@@ -637,6 +671,21 @@ def inspect_heap(
             return _heap_chunks(allocator, glibc_ver, start_addr=address, limit=limit, offset=offset)
         return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
 
+    # Direct symbol-free main_arena parsing when caller explicitly passed `main_arena_addr`
+    arena_nosym: dict[str, Any] | None = None
+    if not pwndbg_ready and main_arena_addr is not None:
+        try:
+            arena_nosym = nosym.inspect_arena_bins(
+                _read_mem_bytes,
+                main_arena_addr,
+                glibc_version=glibc_ver,
+                ptrsize=ptrsize,
+                endian=endian,
+                bin_types=bin_types,
+            )
+        except Exception as exc:
+            pwndbg_err = str(exc)
+
     if view == "summary":
         if pwndbg_ready:
             try:
@@ -647,44 +696,70 @@ def inspect_heap(
                 return res
             except Exception as exc:
                 pwndbg_err = str(exc)
-        # Symbol-free fallback summary
-        if heap_region is None:
+        if heap_region is None and arena_nosym is None:
             return {
                 "supported": True,
                 "initialized": False,
                 "message": "Heap allocator is not yet initialized (no [heap] mapping observed).",
             }
-        walked = nosym.walk_heap_chunks(
-            _read_mem_bytes,
-            heap_region[0],
-            heap_region[1],
-            limit=256,
-            offset=0,
-            ptrsize=ptrsize,
-            endian=endian,
-            tcache_info=tcache_meta,
+        walked = (
+            nosym.walk_heap_chunks(
+                _read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                limit=256,
+                offset=0,
+                ptrsize=ptrsize,
+                endian=endian,
+                tcache_info=tcache_meta,
+                vma_starts=heap_region[2],
+            )
+            if heap_region is not None
+            else {"chunks": [], "total_scanned": 0}
         )
         top = next((c for c in reversed(walked["chunks"]) if c.get("is_top_chunk")), None)
-        return {
+        non_empty = {
+            "tcache": tcache_meta.get("non_empty_count", 0) if tcache_meta else 0,
+        }
+        if arena_nosym is not None:
+            non_empty.update(arena_nosym.get("non_empty_bins", {}))
+            out_sum: dict[str, Any] = {
+                "supported": True,
+                "initialized": True,
+                "mode": "main_arena_nosym",
+                "glibc_version": glibc_ver,
+                "main_arena": arena_nosym.get("main_arena"),
+                "heap_start": hex(heap_region[0]) if heap_region else None,
+                "heap_end": hex(heap_region[1]) if heap_region else None,
+                "top_chunk": arena_nosym.get("top_chunk") or ({"addr": top["addr"], "size": top["size"]} if top else None),
+                "chunk_count_scanned": walked["total_scanned"],
+                "non_empty_bins": non_empty,
+                "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
+            }
+            if walked.get("effective_heap_start"):
+                out_sum["effective_heap_start"] = walked["effective_heap_start"]
+            return out_sum
+
+        out_sum = {
             "supported": True,
             "initialized": True,
             "mode": "heuristic_nosym",
             "glibc_version": glibc_ver,
-            "heap_start": hex(heap_region[0]),
-            "heap_end": hex(heap_region[1]),
+            "heap_start": hex(heap_region[0]) if heap_region else None,
+            "heap_end": hex(heap_region[1]) if heap_region else None,
             "top_chunk": {"addr": top["addr"], "size": top["size"]} if top else None,
             "chunk_count_scanned": walked["total_scanned"],
-            "non_empty_bins": {
-                "tcache": tcache_meta.get("non_empty_count", 0) if tcache_meta else 0,
-            },
+            "non_empty_bins": non_empty,
             "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             "hint": (
                 "libc debug symbols unavailable (stripped); returned heuristic tcache/chunks summary. "
-                "Pass `symbol_files` or `main_arena_addr` for arena fast/unsorted/small/large bins, "
-                "or use view='tcache', 'chunks', 'chunk_at', 'pointers'."
+                "Pass `main_arena_addr` or `symbol_files` for arena fast/unsorted/small/large bins."
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
         }
+        if walked.get("effective_heap_start"):
+            out_sum["effective_heap_start"] = walked["effective_heap_start"]
+        return out_sum
 
     if view == "bins":
         if pwndbg_ready:
@@ -696,6 +771,23 @@ def inspect_heap(
                 return res
             except Exception as exc:
                 pwndbg_err = str(exc)
+        if arena_nosym is not None:
+            bins_combined: dict[str, Any] = {}
+            req_types = set(bin_types) if bin_types else {"tcache", "fastbins", "unsortedbin", "smallbins", "largebins"}
+            if "tcache" in req_types:
+                bins_combined["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
+            for k, v in (arena_nosym.get("bins") or {}).items():
+                if k in req_types:
+                    bins_combined[k] = v
+            return {
+                "supported": True,
+                "initialized": True,
+                "mode": "main_arena_nosym",
+                "glibc_version": glibc_ver,
+                "main_arena": arena_nosym.get("main_arena"),
+                "bins": bins_combined,
+                "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
+            }
         # Partial fallback: still return tcache bins without failing!
         return {
             "supported": True,
@@ -709,7 +801,7 @@ def inspect_heap(
             "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             "hint": (
                 "libc is stripped so main_arena bins (fast/unsorted/small/large) could not be resolved; "
-                "returning heuristic tcache bins. Provide `symbol_files` or `main_arena_addr`, or use view='tcache'/'chunks'."
+                "returning heuristic tcache bins. Pass `main_arena_addr` or `symbol_files` to inspect arena bins."
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
         }

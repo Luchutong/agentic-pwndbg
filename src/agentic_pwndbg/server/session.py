@@ -315,7 +315,6 @@ class GdbSession:
         def _watch() -> None:
             last_len = len(_peek_unread())
             last_change = time.monotonic()
-            saw_new_bytes = last_len > 0
             while not stop_watch.is_set() and not self.closed:
                 unread = _peek_unread()
                 if needle is not None and needle in unread:
@@ -331,8 +330,7 @@ class GdbSession:
                 if cur_len > last_len:
                     last_len = cur_len
                     last_change = now
-                    saw_new_bytes = True
-                elif idle_s is not None and saw_new_bytes and (now - last_change) >= idle_s:
+                elif idle_s is not None and (now - last_change) >= idle_s:
                     trigger["reason"] = "until_idle_ms"
                     self._interrupt_inferior()
                     return

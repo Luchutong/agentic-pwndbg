@@ -276,81 +276,90 @@ def check_glibc_compatibility(
     return result
 
 
-def _walk_library_dirs(root: Path) -> Iterator[tuple[Path, list[str]]]:
+def _walk_library_dirs(root: Path, max_depth: int) -> Iterator[tuple[Path, list[str]]]:
     for directory, subdirs, files in os.walk(root, followlinks=False):
         path = Path(directory)
-        if len(path.relative_to(root).parts) >= 3:
+        if len(path.relative_to(root).parts) >= max_depth:
             subdirs.clear()
         else:
             subdirs.sort()
         yield path, sorted(files)
 
 
-def list_available_libcs(extra_dirs: list[str] | None = None) -> list[dict[str, Any]]:
-    """Discover local libc installations within three directory levels of each root."""
-    roots = [Path(path).expanduser() for path in extra_dirs or []]
-    roots.extend((Path.home() / "how2heap/glibc_versions", Path.home() / "glibc-all-in-one/libs"))
-    roots.extend(_SYSTEM_LIBRARY_DIRS)
-    found: dict[Path, dict[str, Any]] = {}
-    visited_roots = set()
-    for path in roots:
+def _library_directories(
+    extra_dirs: list[str] | None, *, nearby: Path | None = None
+) -> Iterator[tuple[Path, Path, list[str]]]:
+    home = Path.home()
+    roots = [(Path(path).expanduser(), 3) for path in extra_dirs or []]
+    if nearby is not None:
+        roots.insert(0, (nearby, 4))
+    roots.extend(
+        (root, 3) for root in (home / "how2heap/glibc_versions", home / "glibc-all-in-one/libs")
+    )
+    roots.extend(
+        (root, 4)
+        for root in (
+            home / "how2heap",
+            home / "glibc-all-in-one",
+            home / ".cache/glibc",
+            Path("/opt"),
+        )
+    )
+    roots.extend((root, 3) for root in _SYSTEM_LIBRARY_DIRS)
+    resolved_roots: dict[Path, int] = {}
+    for path, depth in roots:
         try:
             root = path.resolve()
         except (OSError, RuntimeError):
             continue
-        if root in visited_roots:
-            continue
-        visited_roots.add(root)
-        for directory, files in _walk_library_dirs(root):
-            if directory in found:
-                continue
-            libc_names = [
-                name for name in files if re.fullmatch(rf"libc-{_RELEASE_NUMBER}\.so", name)
-            ]
-            libc = next(
-                (
-                    directory / name
-                    for name in ["libc.so.6", *libc_names]
-                    if (directory / name).is_file()
-                ),
-                None,
-            )
-            if libc is None:
-                continue
-            loaders = (
-                directory / name
-                for name in sorted(files, key=lambda name: not name.startswith("ld-linux"))
-                if is_dynamic_loader(name)
-            )
-            loader = next((path for path in loaders if path.is_file()), None)
+        resolved_roots[root] = max(depth, resolved_roots.get(root, 0))
+    seen_dirs: set[Path] = set()
+    for root, depth in resolved_roots.items():
+        for directory, files in _walk_library_dirs(root, depth):
+            if directory not in seen_dirs:
+                seen_dirs.add(directory)
+                yield root, directory, files
 
-            version = None
-            for parent in (directory, *directory.parents):
-                match = re.match(rf"(?:glibc[-_]?)?({_RELEASE_NUMBER})(?:$|[-_])", parent.name)
-                if match:
-                    version = match[1]
-                    break
-                if parent == root:
-                    break
-            if version is None:
-                release = re.search(
-                    rf"\bstable release version ({_RELEASE_NUMBER})",
-                    _run_tool("strings", libc) or "",
+
+def list_available_libcs(extra_dirs: list[str] | None = None) -> list[dict[str, Any]]:
+    """Discover local libc installations within four directory levels of the search roots."""
+    found: dict[tuple[Path, Path | None], dict[str, Any]] = {}
+    for root, directory, files in _library_directories(extra_dirs):
+        libc, loaders = _local_libc_and_loaders(directory, files=files)
+        if libc is None:
+            continue
+        loader = loaders[0] if loaders else None
+        resolved_pair = (libc.resolve(), loader.resolve() if loader else None)
+        if resolved_pair in found:
+            continue
+
+        version = None
+        for parent in (directory, *directory.parents):
+            match = re.match(rf"(?:glibc[-_]?)?({_RELEASE_NUMBER})(?:$|[-_])", parent.name)
+            if match:
+                version = match[1]
+                break
+            if parent == root:
+                break
+        if version is None:
+            release = re.search(
+                rf"\bstable release version ({_RELEASE_NUMBER})",
+                _run_tool("strings", libc) or "",
+            )
+            if release:
+                version = release[1]
+            else:
+                definition = _max_glibc_version(
+                    _run_tool("readelf", "-V", "-W", libc) or "", "definition"
                 )
-                if release:
-                    version = release[1]
-                else:
-                    definition = _max_glibc_version(
-                        _run_tool("readelf", "-V", "-W", libc) or "", "definition"
-                    )
-                    if definition is not None:
-                        version = definition.removeprefix("GLIBC_")
-            found[directory] = {
-                "dir": str(directory),
-                "libc": str(libc),
-                "ld": str(loader) if loader else None,
-                "version": version,
-            }
+                if definition is not None:
+                    version = definition.removeprefix("GLIBC_")
+        found[resolved_pair] = {
+            "dir": str(directory),
+            "libc": str(libc),
+            "ld": str(loader) if loader else None,
+            "version": version,
+        }
     return list(found.values())
 
 
@@ -385,11 +394,15 @@ def _glibc_minor(label: str | None) -> tuple[int, int] | None:
     return (int(match[1]), int(match[2])) if match else None
 
 
-def _local_libc_and_loaders(directory: Path) -> tuple[Path | None, list[Path]]:
-    try:
-        paths = sorted(directory.iterdir())
-    except OSError:
-        return None, []
+def _local_libc_and_loaders(
+    directory: Path, *, files: list[str] | None = None
+) -> tuple[Path | None, list[Path]]:
+    if files is None:
+        try:
+            files = sorted(path.name for path in directory.iterdir())
+        except OSError:
+            return None, []
+    paths = [directory / name for name in files]
     libc = directory / "libc.so.6"
     if not libc.is_file():
         libc = next(
@@ -470,13 +483,17 @@ def find_matching_loader(
         return result
 
     libc_identity = _path_elf_identity(libc)
-    seen = set()
+    seen: set[Path] = set()
 
-    def consider(loader: Path, fallback_version: str | None = None) -> bool:
-        if loader in seen or not loader.is_file():
+    def consider(loader: Path, colocated_libc: Path | None = None) -> bool:
+        resolved = loader.resolve()
+        if resolved in seen:
             return False
-        seen.add(loader)
-        match, note = _classify_loader(libc, loader, version, libc_identity, fallback_version)
+        seen.add(resolved)
+        if resolved.parent != loader.parent.resolve():
+            colocated_libc, _ = _local_libc_and_loaders(resolved.parent)
+        fallback_version = extract_libc_version_str(colocated_libc) if colocated_libc else None
+        match, note = _classify_loader(libc, resolved, version, libc_identity, fallback_version)
         if match == "exact" or (match == "abi_compatible_patch_diff" and result["ld_path"] is None):
             result.update(ld_path=str(loader), loader_match=match, note=note)
         return match == "exact"
@@ -484,16 +501,13 @@ def find_matching_loader(
     for loader in local_loaders:
         if consider(loader):
             return result
-    for entry in list_available_libcs(extra_dirs=extra_dirs):
-        if not entry.get("ld"):
+    for _, directory, files in _library_directories(extra_dirs, nearby=libc.parent.parent):
+        if not any(is_dynamic_loader(name) for name in files):
             continue
-        loader = Path(entry["ld"]).expanduser().absolute()
-        if loader in seen:
-            continue
-        candidate_libc = entry.get("libc")
-        candidate_version = extract_libc_version_str(candidate_libc) if candidate_libc else None
-        if consider(loader, candidate_version or entry.get("version")):
-            break
+        candidate_libc, loaders = _local_libc_and_loaders(directory, files=files)
+        for loader in loaders:
+            if consider(loader, candidate_libc):
+                return result
     return result
 
 

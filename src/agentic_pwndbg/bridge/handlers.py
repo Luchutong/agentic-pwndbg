@@ -922,6 +922,7 @@ class BridgeDispatcher:
                     ptrsize=ptrsize,
                     endian=endian,
                     include_empty=True,
+                    vma_starts=hr[2],
                 )
                 for b in tc.get("bins", []):
                     if b.get("idx") == idx:
@@ -1242,10 +1243,17 @@ class BridgeDispatcher:
             filt = params.get("filter")
             perms = params.get("perms")
             limit = max(1, min(int(params.get("limit") or 60), 200))
+            filt_lower = str(filt).strip().lower() if filt else None
+            exact_bracket_specials = {"heap": "[heap]", "stack": "[stack]", "vdso": "[vdso]", "vvar": "[vvar]"}
             out: list[dict[str, Any]] = []
             for m in mappings:
-                if filt and str(filt).lower() not in (m["objfile"] or "").lower():
-                    continue
+                obj_lower = (m["objfile"] or "").lower()
+                if filt_lower:
+                    if filt_lower in exact_bracket_specials:
+                        if obj_lower != exact_bracket_specials[filt_lower]:
+                            continue
+                    elif filt_lower not in obj_lower:
+                        continue
                 if perms and any(c not in m["perms"] for c in str(perms) if c != "-"):
                     continue
                 out.append(
@@ -1313,6 +1321,17 @@ class BridgeDispatcher:
         if main_arena_expr is not None:
             main_arena_addr = resolve_address(main_arena_expr, bases, _gdb_eval_int)
 
+        heap_start_val = (
+            resolve_address(params["heap_start"], bases, _gdb_eval_int)
+            if params.get("heap_start") is not None
+            else None
+        )
+        heap_end_val = (
+            resolve_address(params["heap_end"], bases, _gdb_eval_int)
+            if params.get("heap_end") is not None
+            else None
+        )
+
         if view == "diff":
             from agentic_pwndbg.bridge import heap_nosym as nosym
 
@@ -1351,6 +1370,8 @@ class BridgeDispatcher:
             offset=max(0, int(params.get("offset") or 0)),
             main_arena_addr=main_arena_addr,
             symbol_files=params.get("symbol_files"),
+            heap_start=heap_start_val,
+            heap_end=heap_end_val,
             include_empty=bool(params.get("include_empty", False)),
             table_count=int(params.get("table_count") or 16),
             stride=int(params["stride"]) if params.get("stride") is not None else None,
@@ -1377,121 +1398,180 @@ class BridgeDispatcher:
         return snap_id
 
     def _eval_helper_expr(self, expr: str, bases: dict[str, int]) -> dict[str, Any] | None:
-        """Evaluate compact memory/pointer helper expressions: u64(), u32(), i64(), ptr_at(), cstr(), bytes_at()."""
-        helper_re = re.match(
-            r"^(u64|u32|i64|ptr_at|cstr|bytes_at)\s*\((.*)\)$",
-            expr.strip(),
-        )
-        if not helper_re:
+        """Evaluate composable Python/memory expressions containing u64/u32/i64/ptr_at/cstr/bytes_at/sym.
+
+        Supports arbitrary nesting and arithmetic such as:
+        - `u64(notebook[0])`
+        - `u64(ptr_at('notebook', 0))`
+        - `ptr_at('notebook', 0) + 0x18`
+        - `bytes_at(ptr_at('notebook', 0), 8)`
+        - `cstr(u64($rsp + 8))`
+        """
+        helper_token_re = re.compile(r"\b(u64|u32|i64|ptr_at|cstr|bytes_at|sym)\s*\(")
+        if not helper_token_re.search(expr):
             return None
-        fn_name = helper_re.group(1)
-        raw_args = helper_re.group(2).strip()
+
         arch_info = fb.get_arch_info()
         ptrsize = int(arch_info["ptrsize"])
         endian = str(arch_info["endian"])
+        regs = fb.get_registers() if fb.is_process_alive() else {}
 
-        def _split_top_args(s: str) -> list[str]:
-            parts: list[str] = []
-            buf: list[str] = []
-            depth = 0
-            in_quote: str | None = None
-            for ch in s:
-                if in_quote:
-                    buf.append(ch)
-                    if ch == in_quote:
-                        in_quote = None
-                elif ch in ("'", '"'):
-                    in_quote = ch
-                    buf.append(ch)
-                elif ch in "([":
-                    depth += 1
-                    buf.append(ch)
-                elif ch in ")]":
-                    depth = max(0, depth - 1)
-                    buf.append(ch)
-                elif ch == "," and depth == 0:
-                    parts.append("".join(buf).strip())
-                    buf = []
-                else:
-                    buf.append(ch)
-            if buf:
-                parts.append("".join(buf).strip())
-            return [p for p in parts if p]
+        def _to_addr(val: Any) -> int:
+            if isinstance(val, int):
+                return val
+            if isinstance(val, str):
+                s = val.strip()
+                try:
+                    return resolve_address(s, bases, _gdb_eval_int)
+                except Exception:
+                    return _gdb_eval_int(f"&{s}")
+            raise TypeError(f"Expected integer address or symbol name, got {type(val).__name__}")
 
-        def _addr_of(arg: str) -> int:
-            cleaned = arg.strip()
-            if (cleaned.startswith("'") and cleaned.endswith("'")) or (
-                cleaned.startswith('"') and cleaned.endswith('"')
-            ):
-                sym_name = cleaned[1:-1]
-                return _gdb_eval_int(f"&{sym_name}")
-            return resolve_address(cleaned, bases, _gdb_eval_int)
+        def sym(name: str) -> int:
+            return _gdb_eval_int(f"&{name}")
 
-        args = _split_top_args(raw_args)
-        if not args:
-            raise ValueError(f"{fn_name}() requires at least 1 argument")
+        def u64(addr: Any) -> int:
+            a = _to_addr(addr)
+            return int.from_bytes(pwn._read_mem_bytes(a, 8), endian, signed=False)
 
-        if fn_name in ("u64", "u32", "i64"):
-            addr = _addr_of(args[0])
-            nbytes = 4 if fn_name == "u32" else 8
-            signed = fn_name == "i64"
-            raw = pwn._read_mem_bytes(addr, nbytes)
-            val = int.from_bytes(raw, endian, signed=signed)
-            return {
-                "ok": True,
-                "type": fn_name,
-                "addr": hex(addr),
-                "value": val,
-                "hex": hex(val & ((1 << (nbytes * 8)) - 1)),
-            }
+        def u32(addr: Any) -> int:
+            a = _to_addr(addr)
+            return int.from_bytes(pwn._read_mem_bytes(a, 4), endian, signed=False)
 
-        if fn_name == "ptr_at":
-            base_addr = _addr_of(args[0])
-            idx_or_off = int(args[1], 0) if len(args) >= 2 else 0
-            byte_off = int(args[2], 0) if len(args) >= 3 else idx_or_off * ptrsize
-            target_addr = base_addr + byte_off
-            raw = pwn._read_mem_bytes(target_addr, ptrsize)
-            val = int.from_bytes(raw, endian)
-            out: dict[str, Any] = {
-                "ok": True,
-                "type": "ptr_at",
-                "slot_addr": hex(target_addr),
-                "value": hex(val),
-                "int": val,
-            }
-            if val > 0x1000 and pwn.HAS_PWNDBG:
-                ch = pwn.format_chain(val, limit=3)
-                if ch:
-                    out["chain"] = ch
-            return out
+        def i64(addr: Any) -> int:
+            a = _to_addr(addr)
+            return int.from_bytes(pwn._read_mem_bytes(a, 8), endian, signed=True)
 
-        if fn_name == "cstr":
-            addr = _addr_of(args[0])
-            max_len = min(int(args[1], 0) if len(args) >= 2 else 128, 1024)
-            raw = pwn._read_mem_bytes(addr, max_len)
+        def ptr_at(base_or_sym: Any, index: int = 0, byte_offset: int | None = None) -> int:
+            base_addr = _to_addr(base_or_sym)
+            off = byte_offset if byte_offset is not None else int(index) * ptrsize
+            return int.from_bytes(pwn._read_mem_bytes(base_addr + off, ptrsize), endian, signed=False)
+
+        def cstr(addr: Any, max_len: int = 128) -> str:
+            a = _to_addr(addr)
+            raw = pwn._read_mem_bytes(a, min(int(max_len), 1024))
             nul = raw.find(b"\x00")
             if nul != -1:
                 raw = raw[:nul]
+            return raw.decode("utf-8", errors="replace")
+
+        def bytes_at(addr: Any, size: int = 16) -> bytes:
+            a = _to_addr(addr)
+            return bytes(pwn._read_mem_bytes(a, min(int(size), 512)))
+
+        class _SymArrayProxy:
+            """Lazy proxy for untyped global symbols used inside helper expressions (e.g. `notebook[0]`)."""
+
+            def __init__(self, name: str, base_addr: int) -> None:
+                self._name = name
+                self._addr = base_addr
+
+            def __getitem__(self, idx: int) -> int:
+                return ptr_at(self._addr, int(idx))
+
+            def __int__(self) -> int:
+                return self._addr
+
+            def __add__(self, other: int) -> int:
+                return self._addr + int(other)
+
+            def __sub__(self, other: int) -> int:
+                return self._addr - int(other)
+
+        # Rewrite GDB-style syntax (`$rax`, `&sym`, `*(void**)&sym`) into valid Python expressions
+        py_expr = expr.strip()
+        # Handle simple `*(type*)&sym` or `*(type*)addr` -> `u64(&sym)` / `u64(addr)`
+        py_expr = re.sub(r"\*\s*\([^)]*\*+\s*\)\s*(&?[A-Za-z0-9_$]+)", r"u64(\1)", py_expr)
+        # Replace `$reg` tokens with register integer values
+        def _repl_reg(m: re.Match[str]) -> str:
+            rname = m.group(1)
+            if rname in regs:
+                return hex(regs[rname])
+            return str(_gdb_eval_int(f"${rname}"))
+
+        py_expr = re.sub(r"\$([A-Za-z_][A-Za-z0-9_]*)", _repl_reg, py_expr)
+        # Replace `&symbol` with `sym('symbol')` (only unary `&`, not bitwise `a & b`)
+        py_expr = re.sub(r"(?<![A-Za-z0-9_)\]])&([A-Za-z_][A-Za-z0-9_]*)", r"sym('\1')", py_expr)
+
+        # Build dynamic namespace that resolves bare ELF/GDB symbols on lookup
+        builtin_ns: dict[str, Any] = {
+            "__builtins__": {
+                "int": int,
+                "hex": hex,
+                "len": len,
+                "bytes": bytes,
+                "str": str,
+                "min": min,
+                "max": max,
+            },
+            "u64": u64,
+            "u32": u32,
+            "i64": i64,
+            "ptr_at": ptr_at,
+            "cstr": cstr,
+            "bytes_at": bytes_at,
+            "sym": sym,
+        }
+        for bkey in ("pie", "target_pie", "libc", "ld", "loader", "heap", "stack"):
+            if bkey in bases:
+                builtin_ns[bkey] = bases[bkey]
+
+        class _DynamicSymNamespace(dict):
+            def __missing__(self, key: str) -> Any:
+                # Try resolving as a GDB variable or symbol
+                try:
+                    val = gdb.parse_and_eval(key)
+                    t = val.type.strip_typedefs()
+                    if t.code in (gdb.TYPE_CODE_INT, gdb.TYPE_CODE_PTR, gdb.TYPE_CODE_ENUM):
+                        return int(val.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
+                    if t.code == gdb.TYPE_CODE_ARRAY:
+                        addr = int(val.address.cast(gdb.lookup_type("unsigned long"))) & ((1 << 64) - 1)
+                        return _SymArrayProxy(key, addr)
+                except Exception:
+                    pass
+                # Untyped ELF global symbol (e.g. `notebook` in stripped/non-DWARF target)
+                try:
+                    addr = _gdb_eval_int(f"&{key}")
+                    return _SymArrayProxy(key, addr)
+                except Exception as exc:
+                    raise NameError(f"Unknown symbol or variable: {key!r}") from exc
+
+        ns = _DynamicSymNamespace(builtin_ns)
+        result = eval(py_expr, builtin_ns, ns)  # noqa: S307
+
+        if isinstance(result, _SymArrayProxy):
+            result = int(result)
+
+        if isinstance(result, (bytes, bytearray)):
+            raw = bytes(result)
+            return {
+                "ok": True,
+                "type": "bytes",
+                "size": len(raw),
+                "hex": raw.hex(),
+                "ascii": "".join(chr(b) if 32 <= b < 127 else "." for b in raw),
+            }
+        if isinstance(result, str):
             return {
                 "ok": True,
                 "type": "cstr",
-                "addr": hex(addr),
-                "value": raw.decode("utf-8", errors="replace"),
-                "hex": raw.hex(),
+                "value": result,
             }
-
-        if fn_name == "bytes_at":
-            addr = _addr_of(args[0])
-            size = min(int(args[1], 0) if len(args) >= 2 else 16, 512)
-            raw = pwn._read_mem_bytes(addr, size)
-            return {
+        if isinstance(result, int):
+            is_ptr_like = result > 0x1000
+            out_dict: dict[str, Any] = {
                 "ok": True,
-                "type": "bytes_at",
-                "addr": hex(addr),
-                "size": len(raw),
-                "hex": raw.hex(),
+                "type": "int",
+                "value": hex(result) if expr.strip().startswith("ptr_at(") else result,
+                "int": result,
+                "hex": hex(result & ((1 << 64) - 1)),
             }
-        return None
+            if is_ptr_like and pwn.HAS_PWNDBG:
+                ch = pwn.format_chain(result, limit=3)
+                if ch:
+                    out_dict["chain"] = ch
+            return out_dict
+        return {"ok": True, "type": type(result).__name__, "value": result}
 
     def handle_eval_batch(self, params: dict[str, Any]) -> dict[str, Any]:
         expressions = params.get("expressions") or []
