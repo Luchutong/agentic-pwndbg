@@ -947,6 +947,8 @@ class SessionManager:
                     "max_events": int(step.get("max_events") or 50),
                     "start_action": str(step.get("start_action") or "continue"),
                     "ops": step.get("ops") or ["malloc", "calloc", "realloc", "free"],
+                    "skip_loader": bool(step.get("skip_loader", True)),
+                    "caller_filter": step.get("caller_filter"),
                 },
                 timeout_ms=int(step.get("timeout_ms") or 10000),
                 interrupt_on_timeout=True,

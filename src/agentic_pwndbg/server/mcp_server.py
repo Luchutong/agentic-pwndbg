@@ -396,6 +396,7 @@ def create_mcp_server(
         name="debug_heap_trace",
         description=(
             "Record a malloc/calloc/realloc/free timeline inside GDB in a single call (works even on stripped libc). "
+            "Skips dynamic loader (`ld.so`) startup allocations by default (`skip_loader=True`) and supports `caller_filter`. "
             "Returns ordered events with op, size, returned ptr, chunk_size, caller, tcache_idx, and tcache_count_after."
         ),
     )
@@ -405,6 +406,8 @@ def create_mcp_server(
         timeout_ms: int = 10000,
         start_action: Literal["continue", "run"] = "continue",
         ops: list[Literal["malloc", "calloc", "realloc", "free"]] | None = None,
+        skip_loader: bool = True,
+        caller_filter: str | None = None,
         until_output: str | None = None,
         until_idle_ms: int | None = None,
     ) -> dict[str, Any]:
@@ -416,6 +419,8 @@ def create_mcp_server(
                     "max_events": max_events,
                     "start_action": start_action,
                     "ops": ops or ["malloc", "calloc", "realloc", "free"],
+                    "skip_loader": skip_loader,
+                    "caller_filter": caller_filter,
                 },
                 timeout_ms=timeout_ms,
                 interrupt_on_timeout=True,

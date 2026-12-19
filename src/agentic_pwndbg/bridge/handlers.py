@@ -858,6 +858,9 @@ class BridgeDispatcher:
         """Trace malloc/calloc/realloc/free calls with sizes, returned pointers, callers, and tcache counts."""
         max_events = max(1, min(int(params.get("max_events") or 50), 500))
         start_action = str(params.get("start_action") or "continue")
+        skip_loader = bool(params.get("skip_loader", True))
+        caller_filter = params.get("caller_filter")
+        caller_filter_lower = str(caller_filter).lower() if caller_filter else None
         ops_req = params.get("ops") or ["malloc", "calloc", "realloc", "free"]
         ops = [str(o) for o in ops_req if str(o) in ("malloc", "calloc", "realloc", "free")]
         if not ops:
@@ -868,6 +871,18 @@ class BridgeDispatcher:
         finish_bps: list[gdb.FinishBreakpoint] = []
         ptrsize = int(fb.get_arch_info()["ptrsize"])
         endian = str(fb.get_arch_info()["endian"])
+
+        def _is_loader_obj(objfile: str) -> bool:
+            bname = objfile.rsplit("/", 1)[-1]
+            return bname.startswith(("ld-linux", "ld-"))
+
+        def _objfile_for_pc(pc_val: int | None, mappings: list[dict[str, Any]]) -> str:
+            if pc_val is None:
+                return ""
+            for m in mappings:
+                if m["start"] <= pc_val < m["end"]:
+                    return str(m.get("objfile") or "")
+            return ""
 
         def _read_arg(idx: int) -> int | None:
             regs = fb.get_registers()
@@ -884,19 +899,19 @@ class BridgeDispatcher:
                 return regs.get("rax")
             return regs.get("x0")
 
-        def _caller_summary() -> str | None:
+        def _caller_info(mappings: list[dict[str, Any]]) -> tuple[str | None, str]:
             try:
                 f = gdb.selected_frame().older()
                 if f is None:
-                    return None
+                    return None, ""
                 pc = int(f.pc())
-                mappings = pwn.get_vmmap()
                 bases = self._get_bases(mappings)
                 loc = format_offset(pc, bases, mappings)
                 name = f.name()
-                return f"{loc} ({name})" if name else loc
+                summary = f"{loc} ({name})" if name else loc
+                return summary, _objfile_for_pc(pc, mappings)
             except Exception:
-                return None
+                return None, ""
 
         def _tcache_idx_for_size(chunk_size: int | None) -> int | None:
             if chunk_size is None or chunk_size < 2 * ptrsize:
@@ -906,19 +921,31 @@ class BridgeDispatcher:
             return idx if 0 <= idx < 64 else None
 
         def _tcache_count_for_idx(idx: int | None) -> int | None:
+            """Read live tcache count directly via `/proc/<pid>/maps` + `fb.read_memory` (safe inside Breakpoint.stop)."""
             if idx is None:
                 return None
             try:
                 from agentic_pwndbg.bridge import heap_nosym as nosym
 
-                hr = pwn._find_heap_region()
+                mappings = fb.get_vmmap()
+                hr = pwn._find_heap_region(mappings)
                 if hr is None:
                     return None
+                glibc_ver = None
+                for m in mappings:
+                    obj = m.get("objfile") or ""
+                    if "libc" in obj.rsplit("/", 1)[-1]:
+                        mv = re.search(r"(\d+\.\d+(?:[-.\w]+)?)", obj)
+                        if mv:
+                            glibc_ver = mv.group(1)
+                            break
+                if glibc_ver is None:
+                    glibc_ver = pwn._detect_glibc_version()
                 tc = nosym.inspect_tcache(
-                    pwn._read_mem_bytes,
+                    fb.read_memory,
                     hr[0],
                     hr[1],
-                    glibc_version=pwn._detect_glibc_version(),
+                    glibc_version=glibc_ver,
                     ptrsize=ptrsize,
                     endian=endian,
                     include_empty=True,
@@ -941,7 +968,7 @@ class BridgeDispatcher:
                 self.record["ptr"] = hex(ret) if ret is not None else None
                 if ret and ret > 0x1000:
                     try:
-                        hdr = pwn._read_mem_bytes(ret - ptrsize, ptrsize)
+                        hdr = fb.read_memory(ret - ptrsize, ptrsize)
                         csize = int.from_bytes(hdr, endian) & ~7
                         self.record["chunk_size"] = hex(csize)
                         tidx = _tcache_idx_for_size(csize)
@@ -977,15 +1004,30 @@ class BridgeDispatcher:
                     return True
                 # Skip PLT trampoline stubs so each malloc/free call is recorded once at the real implementation
                 try:
-                    cur_name = gdb.selected_frame().name() or ""
+                    cur_frame = gdb.selected_frame()
+                    cur_name = cur_frame.name() or ""
                     if cur_name.endswith("@plt"):
                         return False
+                    cur_pc = int(cur_frame.pc())
                 except Exception:
-                    pass
+                    cur_pc = None
+
+                mappings = fb.get_vmmap()
+                if skip_loader:
+                    cur_obj = _objfile_for_pc(cur_pc, mappings)
+                    if cur_obj and _is_loader_obj(cur_obj):
+                        return False
+
+                caller_str, caller_obj = _caller_info(mappings)
+                if skip_loader and caller_obj and _is_loader_obj(caller_obj):
+                    return False
+                if caller_filter_lower and caller_filter_lower not in (caller_str or "").lower():
+                    return False
+
                 rec: dict[str, Any] = {
                     "seq": len(events) + 1,
                     "op": self.op_name,
-                    "caller": _caller_summary(),
+                    "caller": caller_str,
                 }
                 if self.op_name == "malloc":
                     sz = _read_arg(0)
@@ -997,9 +1039,12 @@ class BridgeDispatcher:
                         pass
                 elif self.op_name == "calloc":
                     nmemb = _read_arg(0) or 0
-                    sz = _read_arg(1) or 0
+                    elem_sz = _read_arg(1) or 0
                     rec["nmemb"] = nmemb
-                    rec["size"] = hex(nmemb * sz)
+                    rec["elem_size"] = hex(elem_sz)
+                    # Guard against overflowed/garbage register values
+                    if nmemb < (1 << 40) and elem_sz < (1 << 40):
+                        rec["size"] = hex(nmemb * elem_sz)
                     events.append(rec)
                     try:
                         finish_bps.append(_AllocFinishBp(rec))
@@ -1021,7 +1066,7 @@ class BridgeDispatcher:
                     tidx = None
                     if ptr and ptr > 0x1000:
                         try:
-                            hdr = pwn._read_mem_bytes(ptr - ptrsize, ptrsize)
+                            hdr = fb.read_memory(ptr - ptrsize, ptrsize)
                             csize = int.from_bytes(hdr, endian) & ~7
                             rec["chunk_size"] = hex(csize)
                             tidx = _tcache_idx_for_size(csize)
@@ -1059,15 +1104,30 @@ class BridgeDispatcher:
             }
 
         try:
+            live = fb.is_process_alive()
             for op in ops:
-                # Prefer direct libc symbol or PLT stub; GDB resolves both via symbol name
-                created_bps.append(_HeapOpBp(op, op))
+                spec = op
+                if live and start_action != "run":
+                    # Break on exact function entry instruction so ABI argument registers are untouched by prologue
+                    try:
+                        addr = _gdb_eval_int(f"&{op}")
+                        if addr > 0x1000:
+                            spec = f"*{hex(addr)}"
+                    except Exception:
+                        spec = op
+                created_bps.append(_HeapOpBp(spec, op))
 
             self.state.exited = False
             self.state.last_stop_event = {"stop_reason": "running"}
             self.state.stop_event.clear()
 
-            if start_action == "run" or not fb.is_process_alive():
+            if start_action == "run" or not live:
+                if live:
+                    try:
+                        gdb.execute("kill", to_string=True)
+                    except Exception:
+                        pass
+                    self.state.stop_event.clear()
                 self.state.delta.reset()
                 gdb.execute("run", to_string=True)
             else:

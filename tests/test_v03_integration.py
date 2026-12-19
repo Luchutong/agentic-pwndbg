@@ -118,6 +118,8 @@ def test_v03_heap_views_tcache_diff_pointers_and_nosym_fallback(
     )
     assert chunk_b["ok"] is True
     assert chunk_b["chunk"]["status"] == "tcache_free"
+    assert "bk" not in chunk_b["chunk"]
+    assert chunk_b["chunk"].get("key") is not None
 
     # Also verify summary & bins degrade gracefully even under plain_gdb (no pwndbg / no symbols)
     summary = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "summary"})
@@ -131,13 +133,7 @@ def test_v03_heap_trace_timeline(manager: SessionManager) -> None:
     assert started["ok"] is True
     session = manager.get_session(started["session_id"])
 
-    # Start at main (skipping ld.so startup allocations) and break at inspect_point_2
-    session.call(
-        protocol.METHOD_RUN,
-        {"action": "start", "profile": "minimal"},
-        timeout_ms=10000,
-        interrupt_on_timeout=True,
-    )
+    # 1. Trace directly from start_action="run" (default skip_loader=True) — must skip ld.so startup allocations!
     session.call(
         protocol.METHOD_BREAKPOINTS,
         {"action": "add", "specs": [{"location": "inspect_point_2"}]},
@@ -145,17 +141,22 @@ def test_v03_heap_trace_timeline(manager: SessionManager) -> None:
 
     traced = session.call(
         protocol.METHOD_HEAP_TRACE,
-        {"max_events": 20, "start_action": "continue", "ops": ["malloc", "free"]},
+        {"max_events": 20, "start_action": "run", "ops": ["malloc", "calloc", "free"]},
         timeout_ms=10000,
         interrupt_on_timeout=True,
     )
     assert traced["ok"] is True
     assert traced["event_count"] >= 5
+    # Verify no ld-linux startup noise leaked into the timeline
+    assert all("ld-linux" not in (e.get("caller") or "") for e in traced["events"])
     ops = [e["op"] for e in traced["events"]]
     assert ops.count("malloc") == 4
     assert ops.count("free") == 1
     free_ev = next(e for e in traced["events"] if e["op"] == "free")
     assert free_ev.get("tcache_idx") == 1
+    assert free_ev.get("tcache_count_after") == 1
+    malloc_ev = next(e for e in traced["events"] if e["op"] == "malloc")
+    assert "tcache_count_after" in malloc_ev
 
 
 def test_v03_loader_bases_pie_vs_loader_and_auto_match(manager: SessionManager) -> None:

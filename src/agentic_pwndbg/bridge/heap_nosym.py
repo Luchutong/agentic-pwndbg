@@ -467,7 +467,6 @@ def inspect_chunk_at(
     chunk.update(
         fd_raw=hex(fd) if fd is not None else None,
         fd_decoded=hex(decoded) if decoded is not None else None,
-        bk=hex(second) if second is not None else None,
         user_data_hex=data.hex(),
         user_data_ascii="".join(chr(byte) if 32 <= byte < 127 else "." for byte in data),
     )
@@ -480,6 +479,7 @@ def inspect_chunk_at(
             )
         )
     else:
+        chunk["bk"] = hex(second) if second is not None else None
         chunk.update(key=None, key_matches_tcache=None)
     return chunk
 
