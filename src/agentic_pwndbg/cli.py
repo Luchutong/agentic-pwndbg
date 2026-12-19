@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import uvicorn
+from mcp.server.transport_security import TransportSecuritySettings
 from starlette.responses import JSONResponse
 
 from agentic_pwndbg import __version__
@@ -64,6 +65,7 @@ def build_http_app(
         streamable_http_path=path,
         json_response=json_response,
         stateless_http=stateless_http,
+        transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False),
         host=host,
     )
     if token:
