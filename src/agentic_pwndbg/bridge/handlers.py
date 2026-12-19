@@ -40,7 +40,10 @@ class BridgeState:
         self.exit_code: int | None = None
         self.session_mode: str = "launch"
         self.target_binary: str | None = None
+        self.launched_via_loader: bool = False
         self.symbol_files_loaded: set[str] = set()
+        self.heap_snapshots: dict[str, dict[str, Any]] = {}
+        self.heap_snap_seq: int = 0
         self.exec_detected: bool = False
         self.shutdown_requested: bool = False
         self._install_event_hooks()
@@ -192,6 +195,7 @@ class BridgeDispatcher:
             protocol.METHOD_RESTART: self.handle_restart,
             protocol.METHOD_BREAKPOINTS: self.handle_breakpoints,
             protocol.METHOD_TRACE: self.handle_trace,
+            protocol.METHOD_HEAP_TRACE: self.handle_heap_trace,
             protocol.METHOD_CHECKPOINT: self.handle_checkpoint,
             protocol.METHOD_INSPECT_CONTEXT: self.handle_inspect_context,
             protocol.METHOD_INSPECT_MEMORY: self.handle_inspect_memory,
@@ -217,11 +221,14 @@ class BridgeDispatcher:
         except gdb.error as exc:
             return protocol.RpcResponse.failure(req.id, protocol.ERR_GDB_ERROR, str(exc))
         except Exception as exc:
+            details: dict[str, Any] = {}
+            if os.environ.get("AGENTIC_PWNDBG_DEBUG") == "1" or req.params.get("debug"):
+                details["traceback"] = traceback.format_exc(limit=5)
             return protocol.RpcResponse.failure(
                 req.id,
                 protocol.ERR_INTERNAL,
                 str(exc),
-                details={"traceback": traceback.format_exc(limit=5)},
+                details=details,
             )
 
     def handle_ping(self, params: dict[str, Any]) -> dict[str, Any]:
@@ -267,7 +274,11 @@ class BridgeDispatcher:
         self.state.delta.reset()
         self.state.session_mode = mode
         self.state.target_binary = os.path.realpath(str(target_binary)) if target_binary else None
+        self.state.launched_via_loader = bool(
+            binary and re.match(r"^ld-(?:linux.*|\d+\.\d+).*\.so", os.path.basename(str(binary)))
+        )
         self.state.symbol_files_loaded.clear()
+        self.state.heap_snapshots.clear()
         self.state.exec_detected = False
 
         if cwd:
@@ -369,6 +380,9 @@ class BridgeDispatcher:
         except Exception:
             pass
 
+    def _get_bases(self, mappings: list[dict[str, Any]] | None = None) -> dict[str, int]:
+        return pwn.get_bases(mappings, target_binary=self.state.target_binary)
+
     def _build_snapshot(
         self,
         *,
@@ -379,6 +393,8 @@ class BridgeDispatcher:
         source_lines: int = 3,
         include_stack: bool = False,
         stack_count: int = 8,
+        include: list[str] | None = None,
+        verbose_on_wait: bool = False,
     ) -> dict[str, Any]:
         alive = fb.is_process_alive()
         stop_info = dict(self.state.last_stop_event)
@@ -400,14 +416,7 @@ class BridgeDispatcher:
         try:
             mappings = pwn.get_vmmap()
             self._maybe_load_target_symbols(mappings)
-            bases = pwn.get_bases(mappings)
-            if self.state.target_binary:
-                tname = os.path.basename(self.state.target_binary)
-                for m in mappings:
-                    obj = m.get("objfile") or ""
-                    if obj and (os.path.realpath(obj) == self.state.target_binary or os.path.basename(obj) == tname):
-                        bases["pie"] = int(m["base"])
-                        break
+            bases = self._get_bases(mappings)
         except Exception as exc:
             mappings = []
             bases = {}
@@ -431,58 +440,64 @@ class BridgeDispatcher:
             pass
         out["location"] = " ".join(loc_parts)
 
-        try:
-            regs, chains = pwn.get_registers_and_chains()
-            out["registers"] = self.state.delta.update(regs, chains, full=full_regs)
-        except Exception as exc:
-            regs = {}
-            out["registers"] = {"mode": "error", "error": str(exc)}
-            warnings.append(f"regs_unavailable: {exc}")
-
+        # Detect stdin wait early so we can emit an ultra-compact snapshot when waiting for input
+        stdin_hint: str | None = None
         if stop_info.get("stop_reason") == "signal" and stop_info.get("signal") == "SIGINT":
             try:
-                hint = pwn.detect_stdin_block_hint()
-                if hint:
-                    out["hint"] = hint
+                stdin_hint = pwn.detect_stdin_block_hint()
+                if stdin_hint:
+                    out["hint"] = stdin_hint
+                    out["waiting"] = "stdin"
             except Exception:
                 pass
 
-        if profile == "minimal":
-            try:
-                out["disasm"] = pwn.get_disasm(after=3)
-            except Exception as exc:
-                out["disasm"] = []
-                warnings.append(f"disasm_unavailable: {exc}")
+        if stdin_hint and not verbose_on_wait and not include:
             if warnings:
                 out["warnings"] = warnings
             return out
 
-        if profile in ("standard", "pwn"):
+        inc_set = set(include) if include else None
+
+        def _want(section: str, default: bool) -> bool:
+            if inc_set is not None:
+                return section in inc_set
+            return default
+
+        regs: dict[str, int] = {}
+        if _want("registers", True) or _want("changed_regs", False) or _want("stack", profile == "pwn" or include_stack):
             try:
-                out["disasm"] = pwn.get_disasm(after=disasm_lines)
+                regs, chains = pwn.get_registers_and_chains()
+                if _want("registers", True) or _want("changed_regs", False):
+                    out["registers"] = self.state.delta.update(regs, chains, full=full_regs)
+            except Exception as exc:
+                if _want("registers", True):
+                    out["registers"] = {"mode": "error", "error": str(exc)}
+                warnings.append(f"regs_unavailable: {exc}")
+
+        if _want("disasm", profile in ("minimal", "standard", "pwn", "source")):
+            lines_n = 3 if profile in ("minimal", "source") else disasm_lines
+            try:
+                out["disasm"] = pwn.get_disasm(after=lines_n)
             except Exception as exc:
                 out["disasm"] = []
                 warnings.append(f"disasm_unavailable: {exc}")
-        if profile in ("standard", "source"):
+
+        if _want("source", profile in ("standard", "source")):
             try:
                 src = fb.get_source_window(context_lines=source_lines)
                 if src is not None:
                     out["source"] = src
             except Exception:
                 pass
-        if profile == "source" and "disasm" not in out:
+
+        if _want("backtrace", profile != "minimal"):
             try:
-                out["disasm"] = pwn.get_disasm(after=3)
-            except Exception:
-                out["disasm"] = []
+                out["backtrace"] = fb.get_backtrace(limit=bt_limit)
+            except Exception as exc:
+                out["backtrace"] = []
+                warnings.append(f"backtrace_unavailable: {exc}")
 
-        try:
-            out["backtrace"] = fb.get_backtrace(limit=bt_limit)
-        except Exception as exc:
-            out["backtrace"] = []
-            warnings.append(f"backtrace_unavailable: {exc}")
-
-        if profile == "pwn" or include_stack:
+        if _want("stack", profile == "pwn" or include_stack):
             sp = regs.get("rsp") or regs.get("esp") or regs.get("sp")
             if sp is not None:
                 try:
@@ -549,10 +564,12 @@ class BridgeDispatcher:
                     "profile": params.get("profile") or "standard",
                 }
             )
-        until = params.get("until")
+        until = params.get("until") or params.get("until_pc")
         count = max(1, int(params.get("count") or 1))
         profile = str(params.get("profile") or "standard")
         full_regs = bool(params.get("full_regs", False))
+        include = params.get("include")
+        verbose_on_wait = bool(params.get("verbose_on_wait", False))
 
         self.state.exited = False
         self.state.last_stop_event = {"stop_reason": "running"}
@@ -622,7 +639,12 @@ class BridgeDispatcher:
             raise ValueError(f"Unsupported run action: {action!r}")
 
         def _finish() -> dict[str, Any]:
-            return self._build_snapshot(profile=profile, full_regs=full_regs)
+            return self._build_snapshot(
+                profile=profile,
+                full_regs=full_regs,
+                include=include,
+                verbose_on_wait=verbose_on_wait,
+            )
 
         if self.state.stop_event.is_set():
             return _finish()
@@ -639,7 +661,7 @@ class BridgeDispatcher:
         except ValueError:
             pass
         mappings = pwn.get_vmmap()
-        bases = pwn.get_bases(mappings)
+        bases = self._get_bases(mappings)
         from agentic_pwndbg.bridge.addr import parse_symbolic_base
 
         parsed = parse_symbolic_base(text)
@@ -832,6 +854,235 @@ class BridgeDispatcher:
             return _cleanup_and_build()
         return AsyncWaitToken(_cleanup_and_build)
 
+    def handle_heap_trace(self, params: dict[str, Any]) -> dict[str, Any] | AsyncWaitToken:
+        """Trace malloc/calloc/realloc/free calls with sizes, returned pointers, callers, and tcache counts."""
+        max_events = max(1, min(int(params.get("max_events") or 50), 500))
+        start_action = str(params.get("start_action") or "continue")
+        ops_req = params.get("ops") or ["malloc", "calloc", "realloc", "free"]
+        ops = [str(o) for o in ops_req if str(o) in ("malloc", "calloc", "realloc", "free")]
+        if not ops:
+            raise ValueError("'ops' must include at least one of malloc, calloc, realloc, free")
+
+        events: list[dict[str, Any]] = []
+        created_bps: list[gdb.Breakpoint] = []
+        finish_bps: list[gdb.FinishBreakpoint] = []
+        ptrsize = int(fb.get_arch_info()["ptrsize"])
+        endian = str(fb.get_arch_info()["endian"])
+
+        def _read_arg(idx: int) -> int | None:
+            regs = fb.get_registers()
+            # x86_64 SysV ABI: rdi, rsi, rdx; aarch64: x0, x1, x2
+            if "rdi" in regs:
+                names = ("rdi", "rsi", "rdx")
+            else:
+                names = ("x0", "x1", "x2")
+            return regs.get(names[idx]) if idx < len(names) else None
+
+        def _read_ret() -> int | None:
+            regs = fb.get_registers()
+            if "rax" in regs:
+                return regs.get("rax")
+            return regs.get("x0")
+
+        def _caller_summary() -> str | None:
+            try:
+                f = gdb.selected_frame().older()
+                if f is None:
+                    return None
+                pc = int(f.pc())
+                mappings = pwn.get_vmmap()
+                bases = self._get_bases(mappings)
+                loc = format_offset(pc, bases, mappings)
+                name = f.name()
+                return f"{loc} ({name})" if name else loc
+            except Exception:
+                return None
+
+        def _tcache_idx_for_size(chunk_size: int | None) -> int | None:
+            if chunk_size is None or chunk_size < 2 * ptrsize:
+                return None
+            step = 2 * ptrsize
+            idx = (chunk_size - 2 * step) // step
+            return idx if 0 <= idx < 64 else None
+
+        def _tcache_count_for_idx(idx: int | None) -> int | None:
+            if idx is None:
+                return None
+            try:
+                from agentic_pwndbg.bridge import heap_nosym as nosym
+
+                hr = pwn._find_heap_region()
+                if hr is None:
+                    return None
+                tc = nosym.inspect_tcache(
+                    pwn._read_mem_bytes,
+                    hr[0],
+                    hr[1],
+                    glibc_version=pwn._detect_glibc_version(),
+                    ptrsize=ptrsize,
+                    endian=endian,
+                    include_empty=True,
+                )
+                for b in tc.get("bins", []):
+                    if b.get("idx") == idx:
+                        return int(b.get("count", 0))
+            except Exception:
+                pass
+            return None
+
+        class _AllocFinishBp(gdb.FinishBreakpoint):
+            def __init__(self, record: dict[str, Any]) -> None:
+                super().__init__(gdb.selected_frame(), internal=True)
+                self.record = record
+
+            def stop(self) -> bool:
+                ret = _read_ret()
+                self.record["ptr"] = hex(ret) if ret is not None else None
+                if ret and ret > 0x1000:
+                    try:
+                        hdr = pwn._read_mem_bytes(ret - ptrsize, ptrsize)
+                        csize = int.from_bytes(hdr, endian) & ~7
+                        self.record["chunk_size"] = hex(csize)
+                        tidx = _tcache_idx_for_size(csize)
+                        if tidx is not None:
+                            self.record["tcache_idx"] = tidx
+                            tcnt = _tcache_count_for_idx(tidx)
+                            if tcnt is not None:
+                                self.record["tcache_count_after"] = tcnt
+                    except Exception:
+                        pass
+                return len(events) >= max_events
+
+        class _FreeFinishBp(gdb.FinishBreakpoint):
+            def __init__(self, record: dict[str, Any], tidx: int | None) -> None:
+                super().__init__(gdb.selected_frame(), internal=True)
+                self.record = record
+                self.tidx = tidx
+
+            def stop(self) -> bool:
+                if self.tidx is not None:
+                    tcnt = _tcache_count_for_idx(self.tidx)
+                    if tcnt is not None:
+                        self.record["tcache_count_after"] = tcnt
+                return len(events) >= max_events
+
+        class _HeapOpBp(gdb.Breakpoint):
+            def __init__(self, spec: str, op_name: str) -> None:
+                super().__init__(spec, type=gdb.BP_BREAKPOINT, internal=True)
+                self.op_name = op_name
+
+            def stop(self) -> bool:
+                if len(events) >= max_events:
+                    return True
+                # Skip PLT trampoline stubs so each malloc/free call is recorded once at the real implementation
+                try:
+                    cur_name = gdb.selected_frame().name() or ""
+                    if cur_name.endswith("@plt"):
+                        return False
+                except Exception:
+                    pass
+                rec: dict[str, Any] = {
+                    "seq": len(events) + 1,
+                    "op": self.op_name,
+                    "caller": _caller_summary(),
+                }
+                if self.op_name == "malloc":
+                    sz = _read_arg(0)
+                    rec["size"] = hex(sz) if sz is not None else None
+                    events.append(rec)
+                    try:
+                        finish_bps.append(_AllocFinishBp(rec))
+                    except Exception:
+                        pass
+                elif self.op_name == "calloc":
+                    nmemb = _read_arg(0) or 0
+                    sz = _read_arg(1) or 0
+                    rec["nmemb"] = nmemb
+                    rec["size"] = hex(nmemb * sz)
+                    events.append(rec)
+                    try:
+                        finish_bps.append(_AllocFinishBp(rec))
+                    except Exception:
+                        pass
+                elif self.op_name == "realloc":
+                    old_ptr = _read_arg(0)
+                    sz = _read_arg(1)
+                    rec["old_ptr"] = hex(old_ptr) if old_ptr is not None else None
+                    rec["size"] = hex(sz) if sz is not None else None
+                    events.append(rec)
+                    try:
+                        finish_bps.append(_AllocFinishBp(rec))
+                    except Exception:
+                        pass
+                elif self.op_name == "free":
+                    ptr = _read_arg(0)
+                    rec["ptr"] = hex(ptr) if ptr is not None else None
+                    tidx = None
+                    if ptr and ptr > 0x1000:
+                        try:
+                            hdr = pwn._read_mem_bytes(ptr - ptrsize, ptrsize)
+                            csize = int.from_bytes(hdr, endian) & ~7
+                            rec["chunk_size"] = hex(csize)
+                            tidx = _tcache_idx_for_size(csize)
+                            if tidx is not None:
+                                rec["tcache_idx"] = tidx
+                        except Exception:
+                            pass
+                    events.append(rec)
+                    if tidx is not None:
+                        try:
+                            finish_bps.append(_FreeFinishBp(rec, tidx))
+                        except Exception:
+                            pass
+                return len(events) >= max_events and self.op_name == "free" and rec.get("tcache_idx") is None
+
+        def _cleanup_and_build() -> dict[str, Any]:
+            for bp in created_bps + list(finish_bps):
+                try:
+                    if bp.is_valid():
+                        bp.delete()
+                except Exception:
+                    pass
+            reason = (
+                "max_events_reached"
+                if len(events) >= max_events
+                else self.state.last_stop_event.get("stop_reason", "stopped")
+            )
+            return {
+                "event_count": len(events),
+                "max_events": max_events,
+                "stopped_reason": reason,
+                "alive": fb.is_process_alive(),
+                "inferior_pid": fb.get_inferior_pid(),
+                "events": events,
+            }
+
+        try:
+            for op in ops:
+                # Prefer direct libc symbol or PLT stub; GDB resolves both via symbol name
+                created_bps.append(_HeapOpBp(op, op))
+
+            self.state.exited = False
+            self.state.last_stop_event = {"stop_reason": "running"}
+            self.state.stop_event.clear()
+
+            if start_action == "run" or not fb.is_process_alive():
+                self.state.delta.reset()
+                gdb.execute("run", to_string=True)
+            else:
+                gdb.execute("continue", to_string=True)
+        except Exception:
+            for bp in created_bps:
+                try:
+                    bp.delete()
+                except Exception:
+                    pass
+            raise
+
+        if self.state.stop_event.is_set():
+            return _cleanup_and_build()
+        return AsyncWaitToken(_cleanup_and_build)
+
     @staticmethod
     def _parse_checkpoints() -> list[dict[str, Any]]:
         out = fb.strip_ansi(gdb.execute("info checkpoints", to_string=True)).strip()
@@ -894,12 +1145,14 @@ class BridgeDispatcher:
             source_lines=int(params.get("source_lines") or 3),
             include_stack=bool(params.get("include_stack", False)),
             stack_count=int(params.get("stack_count") or 8),
+            include=params.get("include"),
+            verbose_on_wait=True,
         )
 
     def handle_inspect_memory(self, params: dict[str, Any]) -> dict[str, Any]:
         mode = str(params.get("mode") or "telescope")
         mappings = pwn.get_vmmap()
-        bases = pwn.get_bases(mappings)
+        bases = self._get_bases(mappings)
 
         if mode == "search":
             pattern_str = params.get("pattern")
@@ -975,10 +1228,15 @@ class BridgeDispatcher:
     def handle_inspect_layout(self, params: dict[str, Any]) -> dict[str, Any]:
         view = str(params.get("view") or "vmmap")
         mappings = pwn.get_vmmap()
-        bases = pwn.get_bases(mappings)
+        bases = self._get_bases(mappings)
 
         if view == "bases":
-            return {"view": "bases", "bases": {k: hex(v) for k, v in bases.items()}}
+            return {
+                "view": "bases",
+                "launched_via_loader": self.state.launched_via_loader,
+                "target_binary": self.state.target_binary,
+                "bases": {k: hex(v) for k, v in bases.items()},
+            }
 
         if view == "vmmap":
             filt = params.get("filter")
@@ -1042,25 +1300,205 @@ class BridgeDispatcher:
 
     def handle_inspect_heap(self, params: dict[str, Any]) -> dict[str, Any]:
         view = str(params.get("view") or "summary")
+        mappings = pwn.get_vmmap()
+        bases = self._get_bases(mappings)
+
         addr_expr = params.get("address")
         addr: int | None = None
         if addr_expr is not None:
-            mappings = pwn.get_vmmap()
-            bases = pwn.get_bases(mappings)
             addr = resolve_address(addr_expr, bases, _gdb_eval_int)
-        return pwn.inspect_heap(
+
+        main_arena_expr = params.get("main_arena_addr")
+        main_arena_addr: int | None = None
+        if main_arena_expr is not None:
+            main_arena_addr = resolve_address(main_arena_expr, bases, _gdb_eval_int)
+
+        if view == "diff":
+            from agentic_pwndbg.bridge import heap_nosym as nosym
+
+            diff_from = params.get("diff_from") or params.get("checkpoint")
+            if not diff_from or str(diff_from) not in self.state.heap_snapshots:
+                return {
+                    "supported": True,
+                    "error": f"Unknown heap snapshot id: {diff_from!r}",
+                    "available_snapshots": sorted(self.state.heap_snapshots.keys()),
+                    "hint": "Call inspect_heap(view='chunks' or 'tcache', save_snapshot=true) first.",
+                }
+            old_snap = self.state.heap_snapshots[str(diff_from)]
+            cur_chunks = pwn.inspect_heap(view="chunks", limit=512, offset=0)
+            cur_tcache = pwn.inspect_heap(view="tcache", include_empty=False)
+            new_snap = {
+                "chunks": cur_chunks.get("chunks", []),
+                "tcache": cur_tcache.get("tcache", {}),
+            }
+            diff_res = nosym.diff_heap_snapshots(old_snap, new_snap)
+            out: dict[str, Any] = {
+                "supported": True,
+                "view": "diff",
+                "diff_from": str(diff_from),
+                **diff_res,
+            }
+            if params.get("save_snapshot"):
+                snap_id = self._save_heap_snapshot(params.get("save_snapshot"), new_snap)
+                out["snapshot_id"] = snap_id
+            return out
+
+        res = pwn.inspect_heap(
             view=view,
             address=addr,
             bin_types=params.get("bin_types"),
-            limit=max(1, min(int(params.get("limit") or 32), 128)),
+            limit=max(1, min(int(params.get("limit") or 32), 256)),
             offset=max(0, int(params.get("offset") or 0)),
+            main_arena_addr=main_arena_addr,
+            symbol_files=params.get("symbol_files"),
+            include_empty=bool(params.get("include_empty", False)),
+            table_count=int(params.get("table_count") or 16),
+            stride=int(params["stride"]) if params.get("stride") is not None else None,
+            field_offset=int(params.get("field_offset") or 0),
         )
+
+        if params.get("save_snapshot") and res.get("initialized", True) and not res.get("error"):
+            snap_chunks = res.get("chunks") if view == "chunks" else pwn.inspect_heap(view="chunks", limit=512).get("chunks", [])
+            snap_tcache = res.get("tcache") if view == "tcache" else pwn.inspect_heap(view="tcache").get("tcache", {})
+            snap_id = self._save_heap_snapshot(
+                params.get("save_snapshot"),
+                {"chunks": snap_chunks or [], "tcache": snap_tcache or {}},
+            )
+            res["snapshot_id"] = snap_id
+        return res
+
+    def _save_heap_snapshot(self, label: Any, snap: dict[str, Any]) -> str:
+        if isinstance(label, str) and label.strip():
+            snap_id = label.strip()
+        else:
+            self.state.heap_snap_seq += 1
+            snap_id = f"heap_{self.state.heap_snap_seq}"
+        self.state.heap_snapshots[snap_id] = snap
+        return snap_id
+
+    def _eval_helper_expr(self, expr: str, bases: dict[str, int]) -> dict[str, Any] | None:
+        """Evaluate compact memory/pointer helper expressions: u64(), u32(), i64(), ptr_at(), cstr(), bytes_at()."""
+        helper_re = re.match(
+            r"^(u64|u32|i64|ptr_at|cstr|bytes_at)\s*\((.*)\)$",
+            expr.strip(),
+        )
+        if not helper_re:
+            return None
+        fn_name = helper_re.group(1)
+        raw_args = helper_re.group(2).strip()
+        arch_info = fb.get_arch_info()
+        ptrsize = int(arch_info["ptrsize"])
+        endian = str(arch_info["endian"])
+
+        def _split_top_args(s: str) -> list[str]:
+            parts: list[str] = []
+            buf: list[str] = []
+            depth = 0
+            in_quote: str | None = None
+            for ch in s:
+                if in_quote:
+                    buf.append(ch)
+                    if ch == in_quote:
+                        in_quote = None
+                elif ch in ("'", '"'):
+                    in_quote = ch
+                    buf.append(ch)
+                elif ch in "([":
+                    depth += 1
+                    buf.append(ch)
+                elif ch in ")]":
+                    depth = max(0, depth - 1)
+                    buf.append(ch)
+                elif ch == "," and depth == 0:
+                    parts.append("".join(buf).strip())
+                    buf = []
+                else:
+                    buf.append(ch)
+            if buf:
+                parts.append("".join(buf).strip())
+            return [p for p in parts if p]
+
+        def _addr_of(arg: str) -> int:
+            cleaned = arg.strip()
+            if (cleaned.startswith("'") and cleaned.endswith("'")) or (
+                cleaned.startswith('"') and cleaned.endswith('"')
+            ):
+                sym_name = cleaned[1:-1]
+                return _gdb_eval_int(f"&{sym_name}")
+            return resolve_address(cleaned, bases, _gdb_eval_int)
+
+        args = _split_top_args(raw_args)
+        if not args:
+            raise ValueError(f"{fn_name}() requires at least 1 argument")
+
+        if fn_name in ("u64", "u32", "i64"):
+            addr = _addr_of(args[0])
+            nbytes = 4 if fn_name == "u32" else 8
+            signed = fn_name == "i64"
+            raw = pwn._read_mem_bytes(addr, nbytes)
+            val = int.from_bytes(raw, endian, signed=signed)
+            return {
+                "ok": True,
+                "type": fn_name,
+                "addr": hex(addr),
+                "value": val,
+                "hex": hex(val & ((1 << (nbytes * 8)) - 1)),
+            }
+
+        if fn_name == "ptr_at":
+            base_addr = _addr_of(args[0])
+            idx_or_off = int(args[1], 0) if len(args) >= 2 else 0
+            byte_off = int(args[2], 0) if len(args) >= 3 else idx_or_off * ptrsize
+            target_addr = base_addr + byte_off
+            raw = pwn._read_mem_bytes(target_addr, ptrsize)
+            val = int.from_bytes(raw, endian)
+            out: dict[str, Any] = {
+                "ok": True,
+                "type": "ptr_at",
+                "slot_addr": hex(target_addr),
+                "value": hex(val),
+                "int": val,
+            }
+            if val > 0x1000 and pwn.HAS_PWNDBG:
+                ch = pwn.format_chain(val, limit=3)
+                if ch:
+                    out["chain"] = ch
+            return out
+
+        if fn_name == "cstr":
+            addr = _addr_of(args[0])
+            max_len = min(int(args[1], 0) if len(args) >= 2 else 128, 1024)
+            raw = pwn._read_mem_bytes(addr, max_len)
+            nul = raw.find(b"\x00")
+            if nul != -1:
+                raw = raw[:nul]
+            return {
+                "ok": True,
+                "type": "cstr",
+                "addr": hex(addr),
+                "value": raw.decode("utf-8", errors="replace"),
+                "hex": raw.hex(),
+            }
+
+        if fn_name == "bytes_at":
+            addr = _addr_of(args[0])
+            size = min(int(args[1], 0) if len(args) >= 2 else 16, 512)
+            raw = pwn._read_mem_bytes(addr, size)
+            return {
+                "ok": True,
+                "type": "bytes_at",
+                "addr": hex(addr),
+                "size": len(raw),
+                "hex": raw.hex(),
+            }
+        return None
 
     def handle_eval_batch(self, params: dict[str, Any]) -> dict[str, Any]:
         expressions = params.get("expressions") or []
         frame_idx = int(params.get("frame") or 0)
         max_depth = max(1, min(int(params.get("max_depth") or 2), 6))
         max_elements = max(1, min(int(params.get("max_elements") or 16), 128))
+        auto_cast_unknown = bool(params.get("auto_cast_unknown_symbols", True))
 
         orig_frame = None
         if fb.is_process_alive():
@@ -1079,6 +1517,12 @@ class BridgeDispatcher:
             r"^\s*(x/\S*|p/\S*|info\s+|telescope\b|hexdump\b|vmmap\b|heap\b|bins\b|disass\w*\b|bt\b|context\b)",
             re.IGNORECASE,
         )
+        index_sym_re = re.compile(r"^\s*([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(0x[0-9a-fA-F]+|\d+)\s*\]\s*$")
+        mappings = pwn.get_vmmap()
+        bases = self._get_bases(mappings)
+        ptrsize = int(fb.get_arch_info()["ptrsize"])
+        endian = str(fb.get_arch_info()["endian"])
+
         results: dict[str, Any] = {}
         try:
             for expr in expressions:
@@ -1087,9 +1531,19 @@ class BridgeDispatcher:
                     results[expr_s] = {
                         "ok": False,
                         "error": f"'{expr_s}' looks like a GDB/pwndbg CLI command, not a C/GDB expression.",
-                        "hint": "Use `inspect_memory` (for memory/strings/disasm) or `exec_raw` (for arbitrary GDB commands). For a C string pointer in `eval_batch`, pass `(char*)$rax`.",
+                        "hint": "Use `inspect_memory` or `exec_raw`. In `eval_batch`, use `cstr($rax)`, `u64($rsp)`, or `ptr_at('sym', 0)`.",
                     }
                     continue
+                # Check compact memory helper expressions first
+                try:
+                    helper_res = self._eval_helper_expr(expr_s, bases)
+                    if helper_res is not None:
+                        results[expr_s] = helper_res
+                        continue
+                except Exception as exc:
+                    results[expr_s] = {"ok": False, "error": str(exc)}
+                    continue
+
                 try:
                     val = gdb.parse_and_eval(expr_s)
                     results[expr_s] = {
@@ -1098,7 +1552,46 @@ class BridgeDispatcher:
                         "value": _format_gdb_value(val, max_depth=max_depth, max_elements=max_elements),
                     }
                 except Exception as exc:
-                    results[expr_s] = {"ok": False, "error": str(exc)}
+                    err_msg = str(exc)
+                    if "has unknown type" in err_msg:
+                        # Auto-resolve `sym[idx]` as pointer array when enabled, or emit direct cast hint
+                        m_idx = index_sym_re.match(expr_s)
+                        if m_idx and auto_cast_unknown:
+                            sym_name = m_idx.group(1)
+                            idx_val = int(m_idx.group(2), 0)
+                            try:
+                                sym_addr = _gdb_eval_int(f"&{sym_name}")
+                                slot_addr = sym_addr + idx_val * ptrsize
+                                raw = pwn._read_mem_bytes(slot_addr, ptrsize)
+                                ptr_val = int.from_bytes(raw, endian)
+                                entry: dict[str, Any] = {
+                                    "ok": True,
+                                    "type": "inferred_ptr_array_elem",
+                                    "inferred_cast": True,
+                                    "slot_addr": hex(slot_addr),
+                                    "value": hex(ptr_val),
+                                    "int": ptr_val,
+                                }
+                                if ptr_val > 0x1000 and pwn.HAS_PWNDBG:
+                                    ch = pwn.format_chain(ptr_val, limit=3)
+                                    if ch:
+                                        entry["chain"] = ch
+                                results[expr_s] = entry
+                                continue
+                            except Exception:
+                                pass
+                        m_sym = re.search(r"'([^']+)'\s+has unknown type", err_msg)
+                        sym = m_sym.group(1) if m_sym else expr_s
+                        results[expr_s] = {
+                            "ok": False,
+                            "error": err_msg,
+                            "hint": (
+                                f"Symbol '{sym}' lacks DWARF type info. Use `u64(&{sym})`, `ptr_at('{sym}', 0)`, "
+                                f"or `*(unsigned long*)((char*)&{sym} + 8)`."
+                            ),
+                        }
+                    else:
+                        results[expr_s] = {"ok": False, "error": err_msg}
         finally:
             if orig_frame is not None:
                 try:

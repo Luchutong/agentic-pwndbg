@@ -1,4 +1,4 @@
-"""MCP Server exposing 16 high-density agent-friendly GDB & pwndbg tools.
+"""MCP Server exposing 17 high-density agent-friendly GDB & pwndbg tools.
 
 Supports both `stdio` and `streamable-http` transports via `mcp` 2.x `MCPServer`.
 All blocking debugger RPC calls are offloaded with `asyncio.to_thread` and wrapped
@@ -20,12 +20,12 @@ from agentic_pwndbg.server.manager import SessionManager
 _SERVER_INSTRUCTIONS = """\
 agentic-pwndbg provides a persistent, structured GDB + pwndbg debugging session.
 Prefer high-density workflows to minimize turns and token usage:
-1. Start once with `debug_start` (supports direct binaries as well as custom `ld_path` + `library_path` + `target_binary` with accurate checksec and GLIBC compatibility pre-checks).
-2. Use lossless `stdout_b64` / `stdout_hex` whenever parsing raw binary output; `stdout_text_preview` is escaped for readability only.
-3. Use `debug_io` with `expect_text`/`expect_regex`/`expect_b64` to wait for prompts and reply in 1 call, or `debug_scenario` to run multi-step workflows server-side.
-4. Use `debug_restart` to cleanly restart an exited process or auto-recover a desynchronized session under the same `session_id`.
-5. Use symbolic relative addresses like `pie+0x1234`, `libc+0x21a000`, `heap+0x290`, `stack-0x18`, and `inspect_layout(view="libc")` for loaded libc info.
-6. `eval_batch` evaluates C/GDB expressions (e.g. `(char*)$rax`, `n`), NOT GDB CLI commands (`x/s`, `info`). Use `inspect_memory` or `exec_raw` for those.
+1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching, accurate target `checksec`, symbol loading, and GLIBC compatibility checks.
+2. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; `stdout_text_preview` is escaped for quick visual reading.
+3. Avoid waiting for full timeouts: use `debug_run(..., until_output="choice: ")` or `until_idle_ms=150`, or `debug_io(..., data="...", auto_continue=True)`.
+4. Use `debug_scenario` to chain multi-step workflows with variable `extract`, `data_expr` (`p64`/`u64`/vars), and `assert_*` in 1 call.
+5. `inspect_heap` works even on stripped libc via heuristic symbol-free fallback: use `view="tcache"` (highlights count=0 residual entries & corruption), `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"` (alias/dangling pointer table scan), or `debug_heap_trace` for malloc/free timelines.
+6. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, and auto-infers untyped global pointer arrays like `notebook[0]`.
 """
 
 
@@ -57,7 +57,7 @@ def _format_exception(
     if session_id:
         try:
             sess = mgr.get_session(session_id)
-            gdb_logs = sess.recent_gdb_logs(15)
+            gdb_logs = sess.recent_gdb_logs(10)
         except Exception:
             pass
 
@@ -103,8 +103,8 @@ def create_mcp_server(
         name="debug_start",
         description=(
             "Start a persistent GDB + pwndbg debug session (launch, attach, core, remote, or rr_replay). "
-            "Supports custom `ld_path` + `library_path` + `target_binary` (or direct loader invocation), "
-            "auto-detecting the real target ELF for accurate checksec, symbol loading, and GLIBC compatibility checks."
+            "Supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader when omitted), "
+            "returns real target ELF `checksec`, loads symbols, and checks GLIBC ABI compatibility."
         ),
     )
     async def debug_start(
@@ -113,6 +113,7 @@ def create_mcp_server(
         target_binary: str | None = None,
         ld_path: str | None = None,
         library_path: str | None = None,
+        libc_path: str | None = None,
         symbol_files: list[str] | None = None,
         args: list[str] | None = None,
         env: dict[str, str] | None = None,
@@ -135,6 +136,7 @@ def create_mcp_server(
                 target_binary=target_binary,
                 ld_path=ld_path,
                 library_path=library_path,
+                libc_path=libc_path,
                 symbol_files=symbol_files,
                 args=args,
                 env=env,
@@ -180,14 +182,16 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_io",
         description=(
-            "Binary-safe PTY I/O for the target process. Supports optional `expect_text`/`expect_regex`/`expect_b64` "
-            "to wait for a prompt before writing `write_data` (`utf-8`/`hex`/`base64`). Always returns lossless "
-            "`stdout_b64`, `stdout_hex`, `stdout_offset`, `stdout_len`, and escaped `stdout_text_preview`."
+            "Binary-safe PTY I/O for the target process. Pass `data` (aliases: `write_data`, `send_data`) with "
+            "`encoding` (`utf-8`/`hex`/`base64`). Supports `expect_text`/`expect_regex`/`expect_b64` and `auto_continue=True` "
+            "(writes input then continues until expect/idle/breakpoint). Always returns lossless `stdout_b64`, `stdout_hex`, and `stdout_text_preview`."
         ),
     )
     async def debug_io(
         session_id: str,
+        data: str | None = None,
         write_data: str | None = None,
+        send_data: str | None = None,
         encoding: Literal["utf-8", "hex", "base64"] = "utf-8",
         append_newline: bool = False,
         expect_text: str | None = None,
@@ -196,34 +200,31 @@ def create_mcp_server(
         expect_timeout_ms: int = 3000,
         read_timeout_ms: int = 100,
         max_bytes: int = 8192,
+        auto_continue: bool = False,
+        until_idle_ms: int | None = None,
+        continue_timeout_ms: int = 5000,
     ) -> dict[str, Any]:
-        def _do() -> dict[str, Any]:
-            session = mgr.get_session(session_id)
-            has_expect = any(x is not None for x in (expect_text, expect_regex, expect_b64))
-            if has_expect:
-                exp = session.io.expect(
-                    expect_text=expect_text,
-                    expect_regex=expect_regex,
-                    expect_b64=expect_b64,
-                    timeout_ms=expect_timeout_ms,
-                    max_bytes=max(max_bytes, 65536),
-                )
-                written = 0
-                if exp.get("matched") and write_data is not None:
-                    written = session.io.write(
-                        write_data, encoding=encoding, append_newline=append_newline
-                    )
-                return {"ok": bool(exp.get("matched", False)), "bytes_written": written, **exp}
-
-            written = 0
-            if write_data is not None:
-                written = session.io.write(
-                    write_data, encoding=encoding, append_newline=append_newline
-                )
-            delta = session.io.read_delta(timeout_ms=read_timeout_ms, max_bytes=max_bytes)
-            return {"ok": True, "bytes_written": written, **delta}
-
-        return await _run_tool("debug_io", mgr, _do, session_id=session_id)
+        effective_data = data if data is not None else (write_data if write_data is not None else send_data)
+        return await _run_tool(
+            "debug_io",
+            mgr,
+            lambda: mgr.io_interact(
+                session_id,
+                data=effective_data,
+                encoding=encoding,
+                append_newline=append_newline,
+                expect_text=expect_text,
+                expect_regex=expect_regex,
+                expect_b64=expect_b64,
+                expect_timeout_ms=expect_timeout_ms,
+                read_timeout_ms=read_timeout_ms,
+                max_bytes=max_bytes,
+                auto_continue=auto_continue,
+                until_idle_ms=until_idle_ms,
+                continue_timeout_ms=continue_timeout_ms,
+            ),
+            session_id=session_id,
+        )
 
     @mcp.tool(
         name="debug_stop",
@@ -238,9 +239,10 @@ def create_mcp_server(
         name="debug_run",
         description=(
             "Control target execution (`run`, `restart`, `start`, `starti`, `continue`, `step_in`, `step_over`, "
-            "`stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, `reverse_continue`, `reverse_step`) "
-            "with optional temporary `until` location and timeout->SIGINT interruption. "
-            "Returns a compact stop snapshot plus lossless `stdout_b64`/`stdout_hex`/`stdout_text_preview`."
+            "`stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, `reverse_continue`). "
+            "Supports event-driven stops: `until` / `until_pc`, `until_output`, `until_output_regex`, `until_idle_ms` "
+            "(stops immediately once output matches or goes idle instead of waiting full timeout). "
+            "Supports `include` field filtering and ultra-compact output when `waiting='stdin'`."
         ),
     )
     async def debug_run(
@@ -263,10 +265,16 @@ def create_mcp_server(
             "reverse_step",
         ] = "continue",
         until: str | None = None,
+        until_pc: str | None = None,
+        until_output: str | None = None,
+        until_output_regex: str | None = None,
+        until_idle_ms: int | None = None,
         count: int = 1,
         timeout_ms: int = 10000,
         profile: Literal["minimal", "standard", "pwn", "source"] = "standard",
         full_regs: bool = False,
+        include: list[str] | None = None,
+        verbose_on_wait: bool = False,
     ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
             if action == "restart":
@@ -281,13 +289,18 @@ def create_mcp_server(
                 protocol.METHOD_RUN,
                 {
                     "action": action,
-                    "until": until,
+                    "until": until or until_pc,
                     "count": count,
                     "profile": profile,
                     "full_regs": full_regs,
+                    "include": include,
+                    "verbose_on_wait": verbose_on_wait,
                 },
                 timeout_ms=timeout_ms,
                 interrupt_on_timeout=True,
+                until_output=until_output,
+                until_output_regex=until_output_regex,
+                until_idle_ms=until_idle_ms,
             )
 
         return await _run_tool("debug_run", mgr, _do, session_id=session_id)
@@ -295,21 +308,27 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_scenario",
         description=(
-            "Execute a batch of ordered debugging/I/O steps server-side in a single turn. "
-            "Supported step `op` values: `breakpoint`, `run`, `start`, `continue`, `restart`, `step_over`, "
-            "`step_in`, `finish`, `send`, `expect`, `expect_and_send`, `read_io`, `inspect_context`, "
-            "`inspect_memory`, `inspect_layout`, `inspect_heap`, `eval_batch`, `exec_raw`."
+            "Execute a batch of ordered debugging/I/O steps server-side in 1 turn. Supports step variables via "
+            "`extract` (regex group or raw byte `slice` with `u64_le`/`hex_int`/`int`/`str`), computed payloads via "
+            "`data_expr` (e.g. `p64(leak - 0x2a0 + 0x920)`), assertions (`assert_expr`, `assert_mem`, `assert_output`), "
+            "and `until_output`/`until_idle_ms`/`auto_continue`."
         ),
     )
     async def debug_scenario(
         session_id: str,
         steps: list[dict[str, Any]],
         stop_on_error: bool = True,
+        initial_vars: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         return await _run_tool(
             "debug_scenario",
             mgr,
-            lambda: mgr.run_scenario(session_id, steps, stop_on_error=stop_on_error),
+            lambda: mgr.run_scenario(
+                session_id,
+                steps,
+                stop_on_error=stop_on_error,
+                initial_vars=initial_vars,
+            ),
             session_id=session_id,
         )
 
@@ -373,6 +392,39 @@ def create_mcp_server(
         return await _run_tool("debug_trace", mgr, _do, session_id=session_id)
 
     @mcp.tool(
+        name="debug_heap_trace",
+        description=(
+            "Record a malloc/calloc/realloc/free timeline inside GDB in a single call (works even on stripped libc). "
+            "Returns ordered events with op, size, returned ptr, chunk_size, caller, tcache_idx, and tcache_count_after."
+        ),
+    )
+    async def debug_heap_trace(
+        session_id: str,
+        max_events: int = 50,
+        timeout_ms: int = 10000,
+        start_action: Literal["continue", "run"] = "continue",
+        ops: list[Literal["malloc", "calloc", "realloc", "free"]] | None = None,
+        until_output: str | None = None,
+        until_idle_ms: int | None = None,
+    ) -> dict[str, Any]:
+        def _do() -> dict[str, Any]:
+            session = mgr.get_session(session_id)
+            return session.call(
+                protocol.METHOD_HEAP_TRACE,
+                {
+                    "max_events": max_events,
+                    "start_action": start_action,
+                    "ops": ops or ["malloc", "calloc", "realloc", "free"],
+                },
+                timeout_ms=timeout_ms,
+                interrupt_on_timeout=True,
+                until_output=until_output,
+                until_idle_ms=until_idle_ms,
+            )
+
+        return await _run_tool("debug_heap_trace", mgr, _do, session_id=session_id)
+
+    @mcp.tool(
         name="debug_checkpoint",
         description="Save, restore, list, or delete GDB execution checkpoints for fast single-threaded rewind.",
     )
@@ -394,7 +446,8 @@ def create_mcp_server(
         name="inspect_context",
         description=(
             "Inspect current execution context on demand: registers (delta or full) with pwndbg pointer chains, "
-            "disassembly with branch hints, source window, backtrace, and optional stack telescope."
+            "disassembly with branch hints, source window, backtrace, and optional stack telescope. "
+            "Pass `include` (e.g. `['pc', 'location', 'registers']`) to trim fields."
         ),
     )
     async def inspect_context(
@@ -405,6 +458,7 @@ def create_mcp_server(
         source_lines: int = 3,
         include_stack: bool = False,
         stack_count: int = 8,
+        include: list[str] | None = None,
     ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
             session = mgr.get_session(session_id)
@@ -417,6 +471,7 @@ def create_mcp_server(
                     "source_lines": source_lines,
                     "include_stack": include_stack,
                     "stack_count": stack_count,
+                    "include": include,
                 },
             )
 
@@ -464,7 +519,8 @@ def create_mcp_server(
         name="inspect_layout",
         description=(
             "Inspect virtual address space layout via `pwndbg.aglib.vmmap`: filtered `vmmap`, "
-            "`bases` (pie/libc/ld/heap/stack), batch `addr_info` reverse lookup, `got_plt`, or `libc` (version, base, key symbol offsets)."
+            "`bases` (explicitly distinguishes `target_pie`/`pie` vs `loader`, plus `libc`/`heap`/`stack`), "
+            "batch `addr_info`, `got_plt`, or `libc` (version, base, key symbol offsets)."
         ),
     )
     async def inspect_layout(
@@ -493,17 +549,27 @@ def create_mcp_server(
     @mcp.tool(
         name="inspect_heap",
         description=(
-            "Graded GLibc heap inspection via `pwndbg.aglib.heap`: start with `summary` (compact), "
-            "then drill into `bins`, paginated `chunks`, or `chunk_at` for a specific chunk address."
+            "GLibc heap inspector with automatic symbol-free fallback on stripped libc. Views: "
+            "`summary`, `tcache` (counts/entries/next/key + anomaly alerts like count=0 residual entry), "
+            "`bins`, `chunks`, `chunk_at` (with in_use/tcache_free/arena_free status), "
+            "`diff` (compare against `diff_from` snapshot), and `pointers` (scan a pointer table at `address` for aliases & dangling pointers)."
         ),
     )
     async def inspect_heap(
         session_id: str,
-        view: Literal["summary", "bins", "chunks", "chunk_at"] = "summary",
+        view: Literal["summary", "tcache", "bins", "chunks", "chunk_at", "diff", "pointers"] = "summary",
         address: str | None = None,
         bin_types: list[str] | None = None,
         limit: int = 32,
         offset: int = 0,
+        main_arena_addr: str | None = None,
+        symbol_files: list[str] | None = None,
+        save_snapshot: str | bool | None = None,
+        diff_from: str | None = None,
+        include_empty: bool = False,
+        table_count: int = 16,
+        stride: int | None = None,
+        field_offset: int = 0,
     ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
             session = mgr.get_session(session_id)
@@ -515,6 +581,14 @@ def create_mcp_server(
                     "bin_types": bin_types,
                     "limit": limit,
                     "offset": offset,
+                    "main_arena_addr": main_arena_addr,
+                    "symbol_files": symbol_files,
+                    "save_snapshot": save_snapshot,
+                    "diff_from": diff_from,
+                    "include_empty": include_empty,
+                    "table_count": table_count,
+                    "stride": stride,
+                    "field_offset": field_offset,
                 },
             )
 
@@ -523,8 +597,9 @@ def create_mcp_server(
     @mcp.tool(
         name="eval_batch",
         description=(
-            "Evaluate multiple C/GDB expressions or variables (e.g. `n`, `(char*)$rax`, `*(uint64_t*)0x6020b8`) "
-            "in a single call with depth/element caps. Does NOT execute GDB CLI commands like `x/s` (use `inspect_memory` or `exec_raw`)."
+            "Evaluate multiple C/GDB expressions or compact memory helpers (`u64(addr)`, `u32(addr)`, `i64(addr)`, "
+            "`ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`) in a single call. "
+            "Auto-infers untyped global pointer array indexing like `notebook[0]`."
         ),
     )
     async def eval_batch(
@@ -533,6 +608,7 @@ def create_mcp_server(
         frame: int = 0,
         max_depth: int = 2,
         max_elements: int = 16,
+        auto_cast_unknown_symbols: bool = True,
     ) -> dict[str, Any]:
         def _do() -> dict[str, Any]:
             session = mgr.get_session(session_id)
@@ -543,6 +619,7 @@ def create_mcp_server(
                     "frame": frame,
                     "max_depth": max_depth,
                     "max_elements": max_elements,
+                    "auto_cast_unknown_symbols": auto_cast_unknown_symbols,
                 },
             )
 

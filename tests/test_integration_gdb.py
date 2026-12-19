@@ -299,6 +299,7 @@ def test_plain_gdb_fallback(manager: SessionManager) -> None:
     assert ev["ok"] is True
     assert ev["results"]["n"]["value"] == 1
 
-    # Heap tool should report unsupported cleanly without crashing
+    # Heap tool degrades gracefully via symbol-free heuristic mode even without pwndbg
     heap = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "summary"})
-    assert heap["supported"] is False
+    assert heap["supported"] is True
+    assert heap["ok"] is True

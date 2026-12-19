@@ -123,16 +123,90 @@ def get_vmmap() -> list[dict[str, Any]]:
     return fb.get_vmmap()
 
 
-def get_bases(mappings: list[dict[str, Any]] | None = None) -> dict[str, int]:
+def get_auxv_target_base(mappings: list[dict[str, Any]]) -> int | None:
+    """Infer main executable mapping base via Linux auxv (AT_PHDR / AT_ENTRY)."""
+    if not fb.is_process_alive():
+        return None
+    try:
+        out = fb.strip_ansi(gdb.execute("info auxv", to_string=True))
+    except Exception:
+        return None
+    candidates: list[int] = []
+    for key in ("AT_PHDR", "AT_ENTRY"):
+        m = re.search(rf"\b{key}\b.*?(0x[0-9a-fA-F]+)", out)
+        if m:
+            candidates.append(int(m.group(1), 16))
+    for addr in candidates:
+        for seg in mappings:
+            if seg["start"] <= addr < seg["end"]:
+                obj = seg.get("objfile") or ""
+                base_name = obj.rsplit("/", 1)[-1]
+                # Skip dynamic loader mapping
+                if base_name.startswith(("ld-linux", "ld-")):
+                    continue
+                return int(seg["base"])
+    return None
+
+
+def get_bases(
+    mappings: list[dict[str, Any]] | None = None,
+    *,
+    target_binary: str | None = None,
+) -> dict[str, int]:
     mappings = mappings if mappings is not None else get_vmmap()
     bases = fb.get_bases(mappings)
-    if HAS_PWNDBG and fb.is_process_alive():
+    launched_via_loader = False
+
+    # Identify dynamic loader mapping explicitly
+    for m in mappings:
+        obj = m.get("objfile") or ""
+        bname = obj.rsplit("/", 1)[-1]
+        if bname.startswith(("ld-linux", "ld-")):
+            bases["ld"] = int(m["base"])
+            bases["loader"] = int(m["base"])
+            break
+
+    # Resolve real target_pie with strict priority:
+    # 1. Exact/basename match against explicit `target_binary` in vmmap
+    # 2. auxv AT_PHDR / AT_ENTRY mapping (non-loader)
+    # 3. pwndbg.aglib.elf.exe() ONLY when it is not the dynamic loader
+    target_pie: int | None = None
+    if target_binary:
+        import os
+
+        real_target = os.path.realpath(target_binary)
+        target_name = os.path.basename(real_target)
+        for m in mappings:
+            obj = m.get("objfile") or ""
+            if not obj:
+                continue
+            if obj == real_target or os.path.basename(obj) == target_name:
+                target_pie = int(m["base"])
+                break
+
+    if target_pie is None:
+        target_pie = get_auxv_target_base(mappings)
+
+    if target_pie is None and HAS_PWNDBG and fb.is_process_alive():
         try:
             exe_base = pwndbg.aglib.elf.exe()
             if exe_base is not None:
-                bases["pie"] = int(exe_base.address)
+                cand = int(exe_base.address)
+                if cand != bases.get("loader"):
+                    target_pie = cand
         except Exception:
             pass
+
+    if target_pie is not None:
+        bases["pie"] = target_pie
+        bases["target_pie"] = target_pie
+    elif "pie" in bases and bases["pie"] == bases.get("loader"):
+        # Never misreport loader base as target PIE
+        launched_via_loader = True
+        bases.pop("pie", None)
+
+    if launched_via_loader:
+        pass
     return bases
 
 
@@ -355,45 +429,291 @@ def get_got_plt(limit: int = 60, name_filter: str | None = None) -> dict[str, An
         return {"supported": False, "error": str(exc), "entries": []}
 
 
+def _find_heap_region(mappings: list[dict[str, Any]] | None = None) -> tuple[int, int] | None:
+    mappings = mappings if mappings is not None else get_vmmap()
+    for m in mappings:
+        if (m.get("objfile") or "") == "[heap]":
+            return int(m["start"]), int(m["end"])
+    return None
+
+
+def _detect_glibc_version() -> str | None:
+    if HAS_PWNDBG and pwndbg_libc is not None:
+        try:
+            v = pwndbg_libc.version()
+            if v:
+                return ".".join(str(x) for x in v)
+        except Exception:
+            pass
+    # Fallback: parse libc path in vmmap (e.g. libc-2.31.so or 2.31-0ubuntu9.9)
+    for m in get_vmmap():
+        obj = m.get("objfile") or ""
+        if "libc" in obj.rsplit("/", 1)[-1]:
+            m_ver = re.search(r"(\d+\.\d+(?:[-.\w]+)?)", obj)
+            if m_ver:
+                return m_ver.group(1)
+    return None
+
+
+def _read_mem_bytes(addr: int, size: int) -> bytes:
+    if HAS_PWNDBG:
+        try:
+            return bytes(pwndbg.aglib.memory.read(addr, size))
+        except Exception:
+            pass
+    return fb.read_memory(addr, size)
+
+
 def inspect_heap(
     view: str = "summary",
     address: int | None = None,
     bin_types: list[str] | None = None,
     limit: int = 32,
     offset: int = 0,
+    *,
+    main_arena_addr: int | None = None,
+    symbol_files: list[str] | None = None,
+    include_empty: bool = False,
+    table_count: int = 16,
+    stride: int | None = None,
+    field_offset: int = 0,
 ) -> dict[str, Any]:
-    """Structured GLibc ptmalloc heap inspection via `pwndbg.aglib.heap`."""
-    if not HAS_PWNDBG:
-        return {"supported": False, "error": "pwndbg is not loaded in this session"}
+    """Structured GLibc ptmalloc heap inspection with automatic symbol-free fallback."""
     if not fb.is_process_alive():
         return {"supported": False, "error": "No live process"}
 
-    allocator = getattr(pwndbg.aglib.heap, "current", None)
-    if allocator is None or not allocator.is_initialized():
+    # Optionally load extra symbol files (e.g. libc debuginfo) before querying
+    if symbol_files:
+        for sf in symbol_files:
+            try:
+                gdb_sf = str(sf).replace("\\", "\\\\").replace(" ", "\\ ")
+                gdb.execute(f"add-symbol-file {gdb_sf}", to_string=True)
+            except Exception:
+                pass
+
+    from agentic_pwndbg.bridge import heap_nosym as nosym
+
+    arch_info = fb.get_arch_info()
+    ptrsize = int(arch_info["ptrsize"])
+    endian = str(arch_info["endian"])
+    glibc_ver = _detect_glibc_version()
+    heap_region = _find_heap_region()
+
+    # Dedicated views powered directly by symbol-free memory inspection (always work even on stripped libc!)
+    if view == "tcache":
+        if heap_region is None:
+            return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
+        tcache = nosym.inspect_tcache(
+            _read_mem_bytes,
+            heap_region[0],
+            heap_region[1],
+            glibc_version=glibc_ver,
+            ptrsize=ptrsize,
+            endian=endian,
+            include_empty=include_empty,
+        )
+        return {"supported": True, "initialized": True, "glibc_version": glibc_ver, "tcache": tcache}
+
+    if view == "pointers":
+        if address is None:
+            return {"supported": True, "error": "'address' is required for view='pointers'"}
+        tcache = None
+        chunks_list: list[dict[str, Any]] = []
+        if heap_region is not None:
+            tcache = nosym.inspect_tcache(
+                _read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                glibc_version=glibc_ver,
+                ptrsize=ptrsize,
+                endian=endian,
+            )
+            walked = nosym.walk_heap_chunks(
+                _read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                limit=512,
+                offset=0,
+                ptrsize=ptrsize,
+                endian=endian,
+                tcache_info=tcache,
+            )
+            chunks_list = walked.get("chunks", [])
+        table_res = nosym.scan_pointer_table(
+            _read_mem_bytes,
+            address,
+            count=max(1, min(int(table_count or 16), 256)),
+            stride=stride,
+            field_offset=field_offset,
+            chunks=chunks_list,
+            ptrsize=ptrsize,
+            endian=endian,
+        )
         return {
             "supported": True,
-            "initialized": False,
-            "message": "Heap allocator is not yet initialized (no heap allocation observed).",
+            "initialized": heap_region is not None,
+            "table_addr": hex(address),
+            **table_res,
         }
 
-    glibc_ver = None
-    if pwndbg_libc is not None:
+    # Check whether pwndbg symbolic allocator works safely (never crash on stripped libc!)
+    pwndbg_ready = False
+    allocator = None
+    pwndbg_err: str | None = None
+    if HAS_PWNDBG:
         try:
-            v = pwndbg_libc.version()
-            glibc_ver = ".".join(str(x) for x in v) if v else None
-        except Exception:
-            pass
+            allocator = getattr(pwndbg.aglib.heap, "current", None)
+            if allocator is not None:
+                if main_arena_addr is not None:
+                    try:
+                        gdb.execute(f"set main-arena {hex(main_arena_addr)}", to_string=True)
+                    except Exception:
+                        pass
+                if allocator.is_initialized() and allocator.main_arena is not None:
+                    pwndbg_ready = True
+        except Exception as exc:
+            pwndbg_err = str(exc)
 
-    if view == "summary":
-        return _heap_summary(allocator, glibc_ver)
-    if view == "bins":
-        return _heap_bins(allocator, glibc_ver, bin_types=bin_types)
-    if view == "chunks":
-        return _heap_chunks(allocator, glibc_ver, start_addr=address, limit=limit, offset=offset)
+    # Always prepare tcache metadata when heap exists so chunk_at/chunks get rich state labels
+    tcache_meta = (
+        nosym.inspect_tcache(
+            _read_mem_bytes,
+            heap_region[0],
+            heap_region[1],
+            glibc_version=glibc_ver,
+            ptrsize=ptrsize,
+            endian=endian,
+        )
+        if heap_region is not None
+        else None
+    )
+
     if view == "chunk_at":
         if address is None:
             return {"supported": True, "error": "address is required for view='chunk_at'"}
-        return _heap_chunk_at(allocator, address)
+        if heap_region is not None:
+            gl_ver_tuple = nosym.parse_glibc_minor(glibc_ver)
+            safe_link = bool(gl_ver_tuple and gl_ver_tuple >= (2, 32))
+            info = nosym.inspect_chunk_at(
+                _read_mem_bytes,
+                address,
+                heap_region[0],
+                heap_region[1],
+                ptrsize=ptrsize,
+                endian=endian,
+                tcache_info=tcache_meta,
+                safe_linking=safe_link,
+            )
+            return {
+                "supported": True,
+                "mode": "symbolic" if pwndbg_ready else "heuristic_nosym",
+                "glibc_version": glibc_ver,
+                "chunk": info,
+            }
+        if pwndbg_ready:
+            return _heap_chunk_at(allocator, address)
+        return {"supported": True, "error": "No [heap] mapping and libc symbols unavailable"}
+
+    if view == "chunks":
+        if heap_region is not None:
+            walked = nosym.walk_heap_chunks(
+                _read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                start_addr=address,
+                limit=limit,
+                offset=offset,
+                ptrsize=ptrsize,
+                endian=endian,
+                tcache_info=tcache_meta,
+            )
+            return {
+                "supported": True,
+                "initialized": True,
+                "glibc_version": glibc_ver,
+                **walked,
+            }
+        if pwndbg_ready:
+            return _heap_chunks(allocator, glibc_ver, start_addr=address, limit=limit, offset=offset)
+        return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
+
+    if view == "summary":
+        if pwndbg_ready:
+            try:
+                res = _heap_summary(allocator, glibc_ver)
+                res["mode"] = "symbolic"
+                if tcache_meta and tcache_meta.get("anomalies"):
+                    res["tcache_anomalies"] = tcache_meta["anomalies"]
+                return res
+            except Exception as exc:
+                pwndbg_err = str(exc)
+        # Symbol-free fallback summary
+        if heap_region is None:
+            return {
+                "supported": True,
+                "initialized": False,
+                "message": "Heap allocator is not yet initialized (no [heap] mapping observed).",
+            }
+        walked = nosym.walk_heap_chunks(
+            _read_mem_bytes,
+            heap_region[0],
+            heap_region[1],
+            limit=256,
+            offset=0,
+            ptrsize=ptrsize,
+            endian=endian,
+            tcache_info=tcache_meta,
+        )
+        top = next((c for c in reversed(walked["chunks"]) if c.get("is_top_chunk")), None)
+        return {
+            "supported": True,
+            "initialized": True,
+            "mode": "heuristic_nosym",
+            "glibc_version": glibc_ver,
+            "heap_start": hex(heap_region[0]),
+            "heap_end": hex(heap_region[1]),
+            "top_chunk": {"addr": top["addr"], "size": top["size"]} if top else None,
+            "chunk_count_scanned": walked["total_scanned"],
+            "non_empty_bins": {
+                "tcache": tcache_meta.get("non_empty_count", 0) if tcache_meta else 0,
+            },
+            "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
+            "hint": (
+                "libc debug symbols unavailable (stripped); returned heuristic tcache/chunks summary. "
+                "Pass `symbol_files` or `main_arena_addr` for arena fast/unsorted/small/large bins, "
+                "or use view='tcache', 'chunks', 'chunk_at', 'pointers'."
+            ),
+            **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
+        }
+
+    if view == "bins":
+        if pwndbg_ready:
+            try:
+                res = _heap_bins(allocator, glibc_ver, bin_types=bin_types)
+                res["mode"] = "symbolic"
+                if tcache_meta and tcache_meta.get("anomalies"):
+                    res["tcache_anomalies"] = tcache_meta["anomalies"]
+                return res
+            except Exception as exc:
+                pwndbg_err = str(exc)
+        # Partial fallback: still return tcache bins without failing!
+        return {
+            "supported": True,
+            "initialized": heap_region is not None,
+            "mode": "heuristic_nosym",
+            "partial": True,
+            "glibc_version": glibc_ver,
+            "bins": {
+                "tcache": tcache_meta.get("bins", []) if tcache_meta else [],
+            },
+            "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
+            "hint": (
+                "libc is stripped so main_arena bins (fast/unsorted/small/large) could not be resolved; "
+                "returning heuristic tcache bins. Provide `symbol_files` or `main_arena_addr`, or use view='tcache'/'chunks'."
+            ),
+            **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
+        }
+
     return {"supported": True, "error": f"Unknown heap view: {view!r}"}
 
 

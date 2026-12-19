@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import collections
 import os
+import re
 import shutil
 import signal
 import socket
@@ -94,6 +95,7 @@ class GdbSession:
         self._gdb_log: collections.deque[str] = collections.deque(maxlen=200)
         self._log_thread: threading.Thread | None = None
         self.inferior_pid: int | None = None
+        self.inferior_state: str = "not_started"
         self.pwndbg_loaded: bool = False
         self.pwndbg_version: str | None = None
         self.init_params: dict[str, Any] = {}
@@ -288,6 +290,58 @@ class GdbSession:
             out.setdefault("ok", True)
             return out
 
+    def _start_io_stop_watcher(
+        self,
+        *,
+        until_output: str | None = None,
+        until_output_regex: str | None = None,
+        until_idle_ms: int | None = None,
+    ) -> tuple[threading.Event, dict[str, Any], threading.Thread | None]:
+        """Watch unread PTY output concurrently while GDB runs and send SIGINT as soon as condition hits."""
+        stop_watch = threading.Event()
+        trigger: dict[str, Any] = {"reason": None}
+        if not until_output and not until_output_regex and not until_idle_ms:
+            return stop_watch, trigger, None
+
+        needle = until_output.encode("utf-8") if until_output else None
+        regex = re.compile(until_output_regex.encode("utf-8"), re.DOTALL) if until_output_regex else None
+        idle_s = max(0.03, until_idle_ms / 1000.0) if until_idle_ms else None
+
+        def _peek_unread() -> bytes:
+            with self.io._condition:
+                start = max(self.io._read_cursor - self.io._buffer_offset, 0)
+                return bytes(self.io._buffer[start:])
+
+        def _watch() -> None:
+            last_len = len(_peek_unread())
+            last_change = time.monotonic()
+            saw_new_bytes = last_len > 0
+            while not stop_watch.is_set() and not self.closed:
+                unread = _peek_unread()
+                if needle is not None and needle in unread:
+                    trigger["reason"] = "until_output"
+                    self._interrupt_inferior()
+                    return
+                if regex is not None and regex.search(unread):
+                    trigger["reason"] = "until_output_regex"
+                    self._interrupt_inferior()
+                    return
+                cur_len = len(unread)
+                now = time.monotonic()
+                if cur_len > last_len:
+                    last_len = cur_len
+                    last_change = now
+                    saw_new_bytes = True
+                elif idle_s is not None and saw_new_bytes and (now - last_change) >= idle_s:
+                    trigger["reason"] = "until_idle_ms"
+                    self._interrupt_inferior()
+                    return
+                stop_watch.wait(0.02)
+
+        t = threading.Thread(target=_watch, name=f"io-watch-{self.session_id}", daemon=True)
+        t.start()
+        return stop_watch, trigger, t
+
     def call(
         self,
         method: str,
@@ -296,13 +350,16 @@ class GdbSession:
         timeout_ms: int = 15000,
         interrupt_on_timeout: bool = False,
         apply_budget: bool = True,
+        until_output: str | None = None,
+        until_output_regex: str | None = None,
+        until_idle_ms: int | None = None,
     ) -> dict[str, Any]:
         """Send one NDJSON RPC request and return the structured response dict."""
         if self.closed or self._sock is None:
             raise RuntimeError(f"Debug session {self.session_id} is closed")
         if self._desynced:
             raise RuntimeError(
-                f"Debug session {self.session_id} is out of sync after an unrecovered timeout; stop and restart the session."
+                f"Debug session {self.session_id} is out of sync after an unrecovered timeout; call debug_restart."
             )
 
         req = protocol.RpcRequest(method=method, params=params or {})
@@ -313,11 +370,26 @@ class GdbSession:
                 raise RuntimeError(f"Debug session {self.session_id} is closed")
             if method == protocol.METHOD_INIT_TARGET and params:
                 self.target_mode = str(params.get("mode") or "launch")
+            is_exec_method = method in (
+                protocol.METHOD_RUN,
+                protocol.METHOD_RESTART,
+                protocol.METHOD_TRACE,
+                protocol.METHOD_HEAP_TRACE,
+            )
+            if is_exec_method:
+                self.inferior_state = "running"
+
+            stop_watch, trigger, watcher_thread = self._start_io_stop_watcher(
+                until_output=until_output if is_exec_method else None,
+                until_output_regex=until_output_regex if is_exec_method else None,
+                until_idle_ms=until_idle_ms if is_exec_method else None,
+            )
             self._sock.settimeout(timeout_s)
             try:
                 self._sock.sendall(req.to_line())
                 resp = self._read_matching_response(req.id, timeout_s)
             except TimeoutError:
+                stop_watch.set()
                 if not interrupt_on_timeout:
                     self._desynced = True
                     raise TimeoutError(
@@ -344,7 +416,13 @@ class GdbSession:
                 return self._finalize(resp, method, apply_budget=apply_budget)
             except OSError as exc:
                 raise RuntimeError(f"Bridge socket error during '{method}': {exc}") from exc
+            finally:
+                stop_watch.set()
+                if watcher_thread is not None:
+                    watcher_thread.join(timeout=0.5)
 
+            if trigger.get("reason"):
+                resp["until_matched"] = trigger["reason"]
             self._sync_metadata_and_io(method, resp)
             return self._finalize(resp, method, apply_budget=apply_budget)
 
@@ -352,10 +430,18 @@ class GdbSession:
         pid = resp.get("inferior_pid")
         if isinstance(pid, int) and pid > 0:
             self.inferior_pid = pid
+            if resp.get("alive") is True:
+                self.inferior_state = "paused"
         elif resp.get("alive") is False:
             self.inferior_pid = None
+            self.inferior_state = "exited" if resp.get("stop_reason") == "exited" else "not_started"
 
-        if method in (protocol.METHOD_RUN, protocol.METHOD_RESTART, protocol.METHOD_TRACE):
+        if method in (
+            protocol.METHOD_RUN,
+            protocol.METHOD_RESTART,
+            protocol.METHOD_TRACE,
+            protocol.METHOD_HEAP_TRACE,
+        ):
             delta = self.io.read_delta(timeout_ms=40, max_bytes=8192)
             resp["stdout_b64"] = delta.get("stdout_b64", "")
             resp["stdout_hex"] = delta.get("stdout_hex", "")

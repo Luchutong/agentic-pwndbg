@@ -31,6 +31,7 @@ EXPECTED_TOOLS = {
     "debug_scenario",
     "debug_breakpoints",
     "debug_trace",
+    "debug_heap_trace",
     "debug_checkpoint",
     "inspect_context",
     "inspect_memory",

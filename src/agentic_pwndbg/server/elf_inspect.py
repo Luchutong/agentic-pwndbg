@@ -34,6 +34,15 @@ _LOADER_SWITCHES = {
 _NEEDED = re.compile(r"(?m)^\s*0x[0-9a-f]+\s+\(NEEDED\)\s+Shared library: \[([^\n]+)\]")
 _VERSION_NAME = re.compile(r"\bName: (GLIBC_\d+(?:\.\d+)+)(?=\s|$)")
 _RELEASE_NUMBER = r"\d+\.\d+(?:\.\d+)?"
+_RELEASE_LABEL = rf"{_RELEASE_NUMBER}(?:-[a-zA-Z0-9.+~:-]+)?"
+_RELEASE_DIR = re.compile(rf"(?:glibc[-_]?)?({_RELEASE_LABEL})(?:_.*)?", re.ASCII)
+_RELEASE_BANNER = re.compile(
+    rf"(?m)^(?:GNU C Library|(?:GNU )?ld\.so)\s+\([^\n)]*\bGLIBC\s+({_RELEASE_LABEL})\)"
+)
+_SYMBOL_LINE = re.compile(
+    r"^\s*\d+:\s+([\da-fA-F]+)\s+(0x[\da-fA-F]+|\d+)"
+    r"\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)"
+)
 
 
 def is_dynamic_loader(path: str | Path) -> bool:
@@ -176,7 +185,7 @@ def _library_cache() -> dict[str, list[Path]]:
 
 
 def check_glibc_compatibility(
-    target_binary: str | Path, library_path: str | None = None
+    target_binary: str | Path, library_path: str | None = None, *, ld_path: str | Path | None = None
 ) -> dict[str, Any]:
     """Compare numeric GLIBC version requirements against the selected libc's definitions."""
     target = Path(target_binary).expanduser().resolve()
@@ -191,6 +200,8 @@ def check_glibc_compatibility(
     target_output = _run_tool("readelf", "-h", "-d", "-W", target)
     if target_output is None:
         warnings.append(f"Unable to inspect ELF file with readelf: {target}")
+        if ld_path is not None:
+            result.update(_loader_report(None, ld_path))
         return result
 
     target_identity = _elf_identity(target_output)
@@ -223,6 +234,7 @@ def check_glibc_compatibility(
         if output is not None:
             provided = _max_glibc_version(output, "definition")
     result["libc_max_glibc"] = provided
+    result.update(_loader_report(libc_path, ld_path))
 
     requirements = []
     pending = deque([(target, target_output)])
@@ -340,3 +352,198 @@ def list_available_libcs(extra_dirs: list[str] | None = None) -> list[dict[str, 
                 "version": version,
             }
     return list(found.values())
+
+
+def extract_libc_version_str(path: str | Path) -> str | None:
+    """Read a glibc release label from the path or embedded ELF metadata."""
+    path = Path(path).expanduser().absolute()
+    parent = path if path.is_dir() else path.parent
+    for directory in (parent, *parent.parents):
+        match = _RELEASE_DIR.fullmatch(directory.name)
+        if match:
+            return match[1]
+
+    banner = _run_tool("strings", path) or ""
+    match = _RELEASE_BANNER.search(banner)
+    if match:
+        return match[1]
+    match = re.search(rf"\bstable release version ({_RELEASE_NUMBER})\b", banner)
+    if match:
+        return match[1]
+    match = re.fullmatch(rf"(?:libc|ld)-({_RELEASE_LABEL})\.so", path.name)
+    if match:
+        return match[1]
+    if is_dynamic_loader(path):
+        # Loader symbol definitions can lag the release number used by libc.
+        return None
+    definition = _max_glibc_version(_run_tool("readelf", "-V", "-W", path) or "", "definition")
+    return definition.removeprefix("GLIBC_") if definition else None
+
+
+def _glibc_minor(label: str | None) -> tuple[int, int] | None:
+    match = re.match(r"(\d+)\.(\d+)", label or "")
+    return (int(match[1]), int(match[2])) if match else None
+
+
+def _local_libc_and_loaders(directory: Path) -> tuple[Path | None, list[Path]]:
+    try:
+        paths = sorted(directory.iterdir())
+    except OSError:
+        return None, []
+    libc = directory / "libc.so.6"
+    if not libc.is_file():
+        libc = next(
+            (
+                path
+                for path in paths
+                if re.fullmatch(rf"libc-{_RELEASE_LABEL}\.so", path.name) and path.is_file()
+            ),
+            None,
+        )
+    loaders = [path for path in paths if is_dynamic_loader(path) and path.is_file()]
+    loaders.sort(key=lambda path: not path.name.startswith("ld-linux"))
+    return libc, loaders
+
+
+def _path_elf_identity(path: Path) -> tuple[str, ...]:
+    return _elf_identity(_run_tool("readelf", "-h", "-W", path) or "")
+
+
+def _classify_loader(
+    libc: Path,
+    loader: Path,
+    libc_version: str | None,
+    libc_identity: tuple[str, ...],
+    fallback_version: str | None = None,
+) -> tuple[str, str]:
+    loader_identity = _path_elf_identity(loader)
+    if all(libc_identity) and all(loader_identity) and libc_identity != loader_identity:
+        return "mismatch", "The libc and loader have different ELF architectures."
+
+    resolved_loader = loader.resolve()
+    same_directory = resolved_loader.parent in (libc.parent.resolve(), libc.resolve().parent)
+    loader_version = extract_libc_version_str(resolved_loader)
+    if loader_version is None and resolved_loader.parent == loader.parent.resolve():
+        loader_version = fallback_version
+    libc_minor, loader_minor = _glibc_minor(libc_version), _glibc_minor(loader_version)
+    if libc_minor is not None and loader_minor is not None and libc_minor != loader_minor:
+        return (
+            "mismatch",
+            f"libc release {libc_version} and loader release {loader_version} differ.",
+        )
+    if same_directory:
+        return "exact", "The loader and libc are installed in the same directory."
+    if libc_version is not None and libc_version == loader_version:
+        return "exact", f"The loader and libc share release {libc_version}."
+    if libc_minor is not None and libc_minor == loader_minor:
+        return (
+            "abi_compatible_patch_diff",
+            f"libc {libc_version} and loader {loader_version} share the GLIBC "
+            f"{libc_minor[0]}.{libc_minor[1]} ABI release with different patch labels. "
+            "Private loader interfaces can differ between builds.",
+        )
+    return "unknown", "Unable to identify both the libc and loader release versions."
+
+
+def find_matching_loader(
+    libc_path_or_dir: str | Path, extra_dirs: list[str] | None = None
+) -> dict[str, Any]:
+    """Find a local loader by co-installation, full release label, then minor release."""
+    path = Path(libc_path_or_dir).expanduser().absolute()
+    if path.is_dir():
+        libc, local_loaders = _local_libc_and_loaders(path)
+    else:
+        libc = path if path.is_file() else None
+        _, local_loaders = _local_libc_and_loaders(path.parent)
+
+    version = extract_libc_version_str(libc) if libc is not None else None
+    result: dict[str, Any] = {
+        "libc_path": str(libc) if libc is not None else None,
+        "libc_version": version,
+        "glibc_version": _glibc_minor(version),
+        "ld_path": None,
+        "loader_match": "not_found",
+        "note": "No loader matched the libc installation or GLIBC release.",
+    }
+    if libc is None:
+        result["note"] = "Unable to locate a libc file at the supplied path."
+        return result
+
+    libc_identity = _path_elf_identity(libc)
+    seen = set()
+
+    def consider(loader: Path, fallback_version: str | None = None) -> bool:
+        if loader in seen or not loader.is_file():
+            return False
+        seen.add(loader)
+        match, note = _classify_loader(libc, loader, version, libc_identity, fallback_version)
+        if match == "exact" or (match == "abi_compatible_patch_diff" and result["ld_path"] is None):
+            result.update(ld_path=str(loader), loader_match=match, note=note)
+        return match == "exact"
+
+    for loader in local_loaders:
+        if consider(loader):
+            return result
+    for entry in list_available_libcs(extra_dirs=extra_dirs):
+        if not entry.get("ld"):
+            continue
+        loader = Path(entry["ld"]).expanduser().absolute()
+        if loader in seen:
+            continue
+        candidate_libc = entry.get("libc")
+        candidate_version = extract_libc_version_str(candidate_libc) if candidate_libc else None
+        if consider(loader, candidate_version or entry.get("version")):
+            break
+    return result
+
+
+def _loader_report(libc: Path | None, ld_path: str | Path | None) -> dict[str, str]:
+    if ld_path is not None:
+        loaders = [Path(ld_path).expanduser().absolute()]
+    elif libc is not None:
+        _, loaders = _local_libc_and_loaders(libc.parent)
+    else:
+        return {}
+    if not loaders:
+        return {}
+    version = extract_libc_version_str(libc) if libc is not None else None
+    identity = _path_elf_identity(libc) if libc is not None else ()
+    report: dict[str, str] = {}
+    for loader in loaders:
+        if libc is None or not loader.is_file():
+            match, note = "unknown", "Unable to inspect both the selected libc and loader."
+        else:
+            match, note = _classify_loader(libc, loader, version, identity)
+        current = {"loader_path": str(loader), "loader_match": match, "loader_note": note}
+        if match == "exact":
+            return current
+        if not report or match == "abi_compatible_patch_diff":
+            report = current
+    return report
+
+
+def get_elf_symbol_info(elf_path: str | Path, symbol_name: str) -> dict[str, Any] | None:
+    """Return a symbol's value, size, type and binding from the ELF symbol tables."""
+    path = Path(elf_path).expanduser().resolve()
+    output = _run_tool("readelf", "-s", "-W", path) or ""
+    best = None
+    best_rank = (False, False)
+    for line in output.splitlines():
+        match = _SYMBOL_LINE.match(line)
+        if match is None:
+            continue
+        value, size, symbol_type, bind, index, name = match.groups()
+        if name != symbol_name and ("@" in symbol_name or name.partition("@")[0] != symbol_name):
+            continue
+        rank = (index != "UND", "@@" in name)
+        if best is not None and rank <= best_rank:
+            continue
+        best_rank = rank
+        best = {
+            "name": symbol_name,
+            "value": hex(int(value, 16)),
+            "size": int(size, 16 if size.startswith("0x") else 10),
+            "type": symbol_type,
+            "bind": bind,
+        }
+    return best
