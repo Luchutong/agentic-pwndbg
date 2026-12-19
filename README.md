@@ -1,6 +1,20 @@
 # agentic-pwndbg
 
-Agent-first **GDB + pwndbg** MCP server for Ubuntu Linux, powered by an in-process Python bridge and isolated inferior PTY.
+Agent-first **GDB + pwndbg** MCP server (`v0.4.3`, 18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and isolated inferior PTY.
+
+> **Setting up for an AI agent?** Follow the step-by-step runbook in [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke-test scripts, and troubleshooting.
+
+## Quick Setup (3 Commands)
+
+```bash
+git clone https://github.com/Luchutong/agentic-pwndbg.git
+cd agentic-pwndbg
+uv sync && uv run agentic-pwndbg --check-env
+```
+
+Confirm `--check-env` exits `0` with non-null `gdb_path` and `"bridge_exists": true` (and `pwndbg_gdbinit` if using pwndbg). Then register the MCP server in your client using either **`stdio`** (same Linux/WSL2 host) or **`streamable-http`** (Windows host -> WSL2, Docker, or remote).
+
+---
 
 ## Why `agentic-pwndbg`?
 
@@ -22,19 +36,19 @@ Traditional GDB/pwndbg workflows are designed for humans (high-frequency single 
 
 ---
 
-## Requirements (Ubuntu)
+## Requirements (Ubuntu / WSL2)
 
 - Ubuntu 22.04 / 24.04 (native Linux or WSL2)
 - `gdb` with embedded Python 3 (tested on GNU gdb 15.1 / Python 3.12)
 - `uv` (`>= 0.5`) and Python `>= 3.11`
-- Optional (recommended): [`pwndbg`](https://github.com/pwndbg/pwndbg) installed at `~/pwndbg` or specified via `PWNDBG_PATH`
+- Optional (recommended): [`pwndbg`](https://github.com/pwndbg/pwndbg) installed at `~/pwndbg`, `/usr/share/pwndbg`, `/opt/pwndbg`, or specified via `PWNDBG_PATH` (degrades gracefully to `plain_gdb` when absent)
 
 ## Installation & Environment Check
 
 ```bash
 git clone https://github.com/Luchutong/agentic-pwndbg.git
 cd agentic-pwndbg
-uv sync --extra dev
+uv sync --extra dev   # or `uv sync` for runtime-only install
 
 # Verify GDB, pwndbg discovery, and in-process bridge path
 uv run agentic-pwndbg --check-env
@@ -42,16 +56,30 @@ uv run agentic-pwndbg --check-env
 
 ---
 
-## Running the MCP Server
+## Running & Configuring the MCP Server
 
-### 1. `stdio` Transport (Default — Claude Code, T3 Code, Cursor, Codex)
+See [SETUP.md](SETUP.md) for full client runbooks, `systemd --user` unit templates, smoke-test scripts, and troubleshooting.
+
+### 1. `stdio` Transport (Default — Same-Host Linux / WSL2 Clients)
 
 ```bash
 uv run agentic-pwndbg --transport stdio
 ```
 
-Example MCP client configuration:
+**Claude Code**:
+```bash
+claude mcp add --transport stdio agentic-pwndbg -- \
+  uv --directory /path/to/agentic-pwndbg run agentic-pwndbg --transport stdio
+```
 
+**Codex CLI (`~/.codex/config.toml`)**:
+```toml
+[mcp_servers.agentic-pwndbg]
+command = "uv"
+args = ["--directory", "/path/to/agentic-pwndbg", "run", "agentic-pwndbg", "--transport", "stdio"]
+```
+
+**Cursor / Generic `mcpServers` JSON**:
 ```json
 {
   "mcpServers": {
@@ -70,8 +98,9 @@ Example MCP client configuration:
 }
 ```
 
-### 2. Streamable HTTP Transport (Remote Agents, Docker, CI, Multi-Client)
+### 2. Streamable HTTP Transport (Windows -> WSL2, Remote Agents, Docker, Multi-Client)
 
+Start the server on Linux / WSL2:
 ```bash
 uv run agentic-pwndbg \
   --transport streamable-http \
@@ -80,11 +109,36 @@ uv run agentic-pwndbg \
   --path /mcp
 ```
 
-Optional flags:
-- `--auth-token <token>` (or `AGENTIC_PWNDBG_TOKEN`): optional Bearer token check for HTTP requests
-- `--stateless-http`: stateless Streamable HTTP mode
-- `--json-response`: return plain JSON responses instead of SSE streams
-- `--gdb /path/to/gdb`: override GDB binary path
+Connect from a client (e.g., Claude Code / Codex CLI / HTTP MCP JSON):
+```bash
+# Claude Code
+claude mcp add --transport http agentic-pwndbg http://127.0.0.1:8765/mcp
+```
+```json
+{
+  "mcpServers": {
+    "agentic-pwndbg": {
+      "type": "streamable-http",
+      "url": "http://127.0.0.1:8765/mcp"
+    }
+  }
+}
+```
+
+### 3. CLI Flags & Environment Variables
+
+| Option / Env Var | Default | Description |
+| :--- | :--- | :--- |
+| `--check-env` | — | Print JSON report of GDB, pwndbg, and bridge paths and exit `0`/`1` |
+| `--transport` | `stdio` | `stdio` or `streamable-http` |
+| `--host` / `--port` / `--path` | `127.0.0.1` / `8765` / `/mcp` | Bind address and endpoint path for Streamable HTTP |
+| `--auth-token` / `AGENTIC_PWNDBG_TOKEN` | unset | Optional Bearer token required on HTTP requests |
+| `--stateless-http` / `--json-response` | `false` | Stateless HTTP mode / plain JSON responses instead of SSE |
+| `--gdb` | `gdb` | Override GDB executable path |
+| `--pwndbg-path` / `PWNDBG_PATH` | auto-discovered | Explicit `pwndbg` directory or `gdbinit.py` path |
+| `AGENTIC_PWNDBG_CACHE_DIR` | `~/.cache/agentic-pwndbg/gadgets` | Disk cache directory for ELF index files |
+| `AGENTIC_PWNDBG_SCAN_WORKERS` | auto | Forked worker count for large ELF scans (`1` disables forking) |
+| `AGENTIC_PWNDBG_DEBUG` | unset | Set to `1` to include full Python tracebacks in bridge error responses |
 
 ---
 
