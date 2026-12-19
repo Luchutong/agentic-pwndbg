@@ -437,3 +437,177 @@ def test_locate_main_arena_rejects_invalid_top_metadata(invalid):
         )
         is None
     )
+
+
+def test_v053_symbolic_bins_strip_sentinel_and_zero_terminator(monkeypatch):
+    """Symbolic bin serialization must strip only the exact circular-bin sentinel and trailing 0x0."""
+    import importlib
+    import sys
+    import types
+
+    monkeypatch.setitem(sys.modules, "gdb", types.ModuleType("gdb"))
+    sys.modules.pop("agentic_pwndbg.bridge.pwndbg_adapter", None)
+    pwn = importlib.import_module("agentic_pwndbg.bridge.pwndbg_adapter")
+
+    arena_addr = 0x7FFFF7BC4B20
+    bin_head = arena_addr + 0x58
+    other_arena_field = arena_addr + 0x120
+    chunk_a = 0x7FFFF7E28000
+    chunk_b = 0x7FFFF7E28200
+
+    class _FakeBin:
+        def __init__(self, fd_chain, bk_chain=None, count=None, is_corrupted=False):
+            self.fd_chain = fd_chain
+            self.bk_chain = bk_chain
+            self.count = count
+            self.is_corrupted = is_corrupted
+
+    unsorted = types.SimpleNamespace(
+        bins={
+            "all": _FakeBin(
+                fd_chain=[chunk_a, bin_head, 0],
+                bk_chain=[chunk_a, bin_head, 0],
+            ),
+            "empty_circ": _FakeBin(fd_chain=[bin_head, 0], bk_chain=[bin_head, 0]),
+            "damaged_other_field": _FakeBin(fd_chain=[other_arena_field, 0]),
+        }
+    )
+    ser, trunc = pwn._serialize_bins_collection(
+        unsorted,
+        include_empty=False,
+        sentinel_resolver=lambda _k: bin_head,
+    )
+    assert trunc is False
+    assert ser == {
+        "all": {
+            "fd_chain": [hex(chunk_a)],
+            "bk_chain": [hex(chunk_a)],
+        },
+        # Non-matching arena field pointer must NOT be silently dropped!
+        "damaged_other_field": {
+            "fd_chain": [hex(other_arena_field)],
+        },
+    }
+
+    # Singly-linked tcache/fastbin strips trailing 0x0
+    tcache = types.SimpleNamespace(
+        bins={
+            0x20: _FakeBin(fd_chain=[chunk_a, chunk_b, 0], count=2),
+            0x30: _FakeBin(fd_chain=[0], count=0),
+        }
+    )
+    ser_tc, _ = pwn._serialize_bins_collection(tcache, include_empty=False)
+    assert ser_tc == {
+        "0x20": {
+            "fd_chain": [hex(chunk_a), hex(chunk_b)],
+            "count": 2,
+        }
+    }
+
+    # Corrupted bins must preserve raw chains untouched for diagnostics
+    corrupted = types.SimpleNamespace(
+        bins={
+            "all": _FakeBin(
+                fd_chain=[chunk_a, 0x4141414141414141, bin_head, 0],
+                is_corrupted=True,
+            )
+        }
+    )
+    ser_bad, _ = pwn._serialize_bins_collection(
+        corrupted,
+        include_empty=False,
+        sentinel_resolver=lambda _k: bin_head,
+    )
+    assert ser_bad["all"]["corrupted"] is True
+    assert ser_bad["all"]["fd_chain"] == [
+        hex(chunk_a),
+        "0x4141414141414141",
+        hex(bin_head),
+        "0x0",
+    ]
+    assert pwn._is_stdin_read_frame("__GI___libc_read") is True
+    assert pwn._is_stdin_read_frame("read") is True
+    assert pwn._is_stdin_read_frame("start_thread") is False
+    assert pwn._is_stdin_read_frame("pthread_cond_wait") is False
+    sys.modules.pop("agentic_pwndbg.bridge.pwndbg_adapter", None)
+
+
+def test_v053_mcp_tool_schemas_are_portable_and_documented():
+    """MCP tools/list schemas must avoid const/mixed-anyOf and declare debug_scenario step fields + debug_run.until."""
+    import asyncio
+    import json
+
+    from agentic_pwndbg.server.mcp_server import (
+        ScenarioStep,
+        _coerce_auto_continue,
+        _coerce_auto_run,
+        _coerce_save_snapshot,
+        create_mcp_server,
+    )
+
+    mcp, _ = create_mcp_server()
+    tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+
+    for name, tool in tools.items():
+        raw_schema = json.dumps(tool.input_schema)
+        assert '"const":' not in raw_schema, f"{name} schema unexpectedly contains JSON Schema const"
+        for prop_name, prop in tool.input_schema.get("properties", {}).items():
+            if "anyOf" in prop:
+                non_null = [x.get("type") for x in prop["anyOf"] if x.get("type") != "null"]
+                assert len(non_null) <= 1, f"{name}.{prop_name} has mixed anyOf: {prop}"
+
+    start_auto_run = tools["debug_start"].input_schema["properties"]["auto_run"]
+    assert start_auto_run["type"] == "string"
+    assert start_auto_run["default"] == "false"
+    assert set(start_auto_run["enum"]) == {"false", "until_stdin", "run", "start", "starti"}
+
+    io_ac = tools["debug_io"].input_schema["properties"]["auto_continue"]
+    assert io_ac["type"] == "string"
+    assert io_ac["default"] == "auto"
+    assert set(io_ac["enum"]) == {"auto", "true", "false"}
+
+    run_until = tools["debug_run"].input_schema["properties"]["until"]
+    assert "waiting_stdin" in run_until.get("description", "")
+
+    scen_schema = tools["debug_scenario"].input_schema
+    assert "$defs" in scen_schema and "ScenarioStep" in scen_schema["$defs"]
+    step_props = scen_schema["$defs"]["ScenarioStep"]["properties"]
+    for expected_field in (
+        "op",
+        "data",
+        "text",
+        "encoding",
+        "expect_text",
+        "timeout_ms",
+        "auto_continue",
+        "expression",
+        "equals_hex",
+    ):
+        assert expected_field in step_props
+
+    # Backward-compatible coercion & literal label preservation
+    assert _coerce_auto_run(True) == "until_stdin"
+    assert _coerce_auto_run(False) == "false"
+    assert _coerce_auto_continue(True) == "true"
+    assert _coerce_auto_continue(False) == "false"
+    assert _coerce_save_snapshot(True) == ""
+    assert _coerce_save_snapshot(False) is None
+    assert _coerce_save_snapshot("true") == "true"
+    assert _coerce_save_snapshot("1") == "1"
+    parsed_step = ScenarioStep.model_validate(
+        {
+            "op": "assert_mem",
+            "address": 0x602000,
+            "equals_hex": "deadbeef",
+            "auto_continue": False,
+            "custom_key": 1,
+        }
+    )
+    dumped = parsed_step.model_dump(exclude_none=True)
+    assert dumped["address"] == "0x602000"
+    assert dumped["equals_hex"] == "deadbeef"
+    assert dumped["auto_continue"] == "false"
+    assert dumped["custom_key"] == 1
+    assert ScenarioStep.model_validate({"op": "send", "data": 1}).data == "1"
+    assert ScenarioStep.model_validate({"data": "missing_op"}).op is None
+

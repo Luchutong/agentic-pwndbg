@@ -13,12 +13,220 @@ from collections.abc import Callable
 from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import MCPServer
-from pydantic import Field
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field
 
 from agentic_pwndbg import __version__, protocol
 from agentic_pwndbg.server import elf_inspect
 from agentic_pwndbg.server.gadgets import find_gadgets as find_gadgets_service
 from agentic_pwndbg.server.manager import SessionManager
+
+
+def _coerce_auto_continue(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("auto", "true", "false"):
+            return low
+        if low in ("1", "yes"):
+            return "true"
+        if low in ("0", "no"):
+            return "false"
+    return value
+
+
+def _coerce_auto_run(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "until_stdin" if value else "false"
+    if value is None:
+        return "false"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("true", "1", "yes"):
+            return "until_stdin"
+        if low in ("false", "0", "no", "none", "off", ""):
+            return "false"
+        if low in ("until_stdin", "run", "start", "starti"):
+            return low
+    return value
+
+
+def _coerce_save_snapshot(value: Any) -> Any:
+    if isinstance(value, bool):
+        return "" if value else None
+    return value
+
+
+def _coerce_address(value: Any) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return hex(value)
+    return value
+
+
+def _coerce_scalar_str(value: Any) -> Any:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return value
+
+
+AutoContinueOption = Annotated[
+    Literal["auto", "true", "false"],
+    BeforeValidator(_coerce_auto_continue),
+]
+
+AutoRunOption = Annotated[
+    Literal["false", "until_stdin", "run", "start", "starti"],
+    BeforeValidator(_coerce_auto_run),
+]
+
+SaveSnapshotOption = Annotated[
+    str | None,
+    BeforeValidator(_coerce_save_snapshot),
+]
+
+
+class ScenarioStep(BaseModel):
+    """Structured schema for one `debug_scenario` step (extra op-specific keys allowed)."""
+
+    model_config = ConfigDict(extra="allow")
+
+    op: str | None = Field(
+        default=None,
+        description=(
+            "Step operation: 'send', 'expect', 'expect_and_send', 'read_io', 'run', 'continue', "
+            "'continue_until_stdin', 'restart', 'start', 'starti', 'step_in', 'step_over', 'stepi', "
+            "'nexti', 'finish', 'breakpoint', 'eval', 'inspect_context', 'inspect_memory', "
+            "'inspect_layout', 'inspect_heap', 'exec_raw', 'assert_output', 'assert_expr', 'assert_mem'."
+        ),
+    )
+    data: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
+        default=None,
+        description="Input payload for `send` / `expect_and_send` (aliases: `write_data`, `send_data`).",
+    )
+    text: Annotated[str | None, BeforeValidator(_coerce_scalar_str)] = Field(
+        default=None,
+        description="UTF-8 text alias: input payload for `send`, or expected substring for `expect` / `expect_and_send`.",
+    )
+    data_expr: str | None = Field(
+        default=None,
+        description="Python expression for `send` / `expect_and_send` with `p64`/`p32`/`u64`/`u32` and extracted vars.",
+    )
+    encoding: Literal["utf-8", "hex", "base64"] | None = Field(
+        default=None,
+        description="Encoding of `data` for `send` / `expect_and_send`: 'utf-8' (default), 'hex', or 'base64'.",
+    )
+    append_newline: bool | None = Field(
+        default=None,
+        description="Append '\\n' after decoded payload on `send` / `expect_and_send`.",
+    )
+    expect_text: str | None = Field(
+        default=None,
+        description="Expected UTF-8 substring for `expect` / `expect_and_send` (aliases: `text`, `contains`).",
+    )
+    expect_regex: str | None = Field(
+        default=None,
+        description="Expected regex for `expect` / `expect_and_send` (alias: `regex`).",
+    )
+    expect_b64: str | None = Field(
+        default=None,
+        description="Expected base64-encoded raw bytes for `expect` / `expect_and_send` (alias: `b64`).",
+    )
+    auto_continue: AutoContinueOption | None = Field(
+        default=None,
+        description="'auto' (default), 'true', or 'false' (booleans also accepted).",
+    )
+    timeout_ms: int | None = Field(
+        default=None,
+        description="Step timeout in milliseconds (e.g. 3000 for `expect`, 10000 for execution ops).",
+    )
+    max_bytes: int | None = Field(
+        default=None,
+        description="Max stdout bytes to return for `expect` / `read_io`.",
+    )
+    until: str | None = Field(
+        default=None,
+        description="Stop condition for execution ops: 'waiting_stdin' (aliases 'stdin'/'io') or target location/address.",
+    )
+    until_stdin: bool | None = Field(
+        default=None,
+        description="Stop on next `read(0)` via zero-SIGINT syscall_entry for execution ops.",
+    )
+    until_output: str | None = Field(
+        default=None,
+        description="Stop execution once this UTF-8 substring appears in stdout.",
+    )
+    until_output_regex: str | None = Field(
+        default=None,
+        description="Stop execution once this regex matches stdout.",
+    )
+    until_idle_ms: int | None = Field(
+        default=None,
+        description="Stop execution after stdout is idle for this many milliseconds.",
+    )
+    start_action: str | None = Field(
+        default=None,
+        description="Start action for `restart` step ('run', 'until_stdin', 'start', 'starti', 'none').",
+    )
+    location: str | None = Field(
+        default=None,
+        description="Breakpoint location for `breakpoint` step (symbol, hex, `pie+0x...`, `libc+0x...`).",
+    )
+    action: str | None = Field(
+        default=None,
+        description="Sub-action for `breakpoint` ('add'/'remove'/'toggle'/'list').",
+    )
+    specs: list[dict[str, Any]] | None = Field(
+        default=None,
+        description="Batch breakpoint specs for `breakpoint` step.",
+    )
+    expressions: list[str] | None = Field(
+        default=None,
+        description="Expression list for `eval` step.",
+    )
+    view: str | None = Field(
+        default=None,
+        description="View selector for `inspect_layout` or `inspect_heap` step.",
+    )
+    mode: str | None = Field(
+        default=None,
+        description="Mode selector for `inspect_memory` step ('telescope', 'hexdump', 'raw', 'disasm', 'search').",
+    )
+    address: Annotated[str | None, BeforeValidator(_coerce_address)] = Field(
+        default=None,
+        description="Target address/expression (string or integer) for `inspect_memory`, `inspect_heap`, or `assert_mem`.",
+    )
+    contains: str | None = Field(
+        default=None,
+        description="Substring assertion for `assert_output` (also alias of `expect_text` on `expect`).",
+    )
+    regex: str | None = Field(
+        default=None,
+        description="Regex for `assert_output` (also alias of `expect_regex` on `expect`).",
+    )
+    expression: str | None = Field(
+        default=None,
+        description="Boolean/value expression for `assert_expr` step (alias: `expr`).",
+    )
+    expr: str | None = Field(
+        default=None,
+        description="Alias for `expression` on `assert_expr` step.",
+    )
+    equals_hex: str | None = Field(
+        default=None,
+        description="Expected hex byte sequence for `assert_mem` step (alias: `expected_hex`).",
+    )
+    expected_hex: str | None = Field(
+        default=None,
+        description="Alias for `equals_hex` on `assert_mem` step.",
+    )
+    extract: Any = Field(
+        default=None,
+        description="Optional variable extraction rule(s): `{'name':'v','regex':'...','group':1,'type':'hex_int'|'str'|'u64_le'}` or `{'v':{...}}`.",
+    )
+    command: str | None = Field(
+        default=None,
+        description="Raw GDB/pwndbg command for `exec_raw` step.",
+    )
 
 _SERVER_INSTRUCTIONS = """\
 agentic-pwndbg provides a persistent, structured GDB + pwndbg debugging session.
@@ -148,11 +356,11 @@ def create_mcp_server(
             ),
         ] = None,
         auto_run: Annotated[
-            bool | Literal["until_stdin", "run", "start", "starti"],
+            AutoRunOption,
             Field(
-                description="If true or 'until_stdin', immediately runs the launched target until its first read(0) stdin prompt (zero-SIGINT) and returns live inferior_pid + initial stdout_*."
+                description="Run immediately on launch: 'false' (default, do not run), 'until_stdin' (run until first read(0) stdin prompt with zero SIGINT and return live inferior_pid + stdout_*), 'run', 'start', or 'starti'."
             ),
-        ] = False,
+        ] = "false",
         auto_run_timeout_ms: Annotated[
             int,
             Field(description="Timeout in milliseconds for `auto_run` (default 10000)."),
@@ -274,9 +482,9 @@ def create_mcp_server(
         ] = 100,
         max_bytes: Annotated[int, Field(description="Max stdout bytes to return (default 8192).")] = 8192,
         auto_continue: Annotated[
-            Literal["auto"] | bool,
+            AutoContinueOption,
             Field(
-                description="'auto' (default): auto-continue when `paused_reason=='waiting_stdin'` (returns `error.code='needs_continue'` on user breakpoints); `true`: always continue; `false`: never continue."
+                description="'auto' (default): auto-continue when `paused_reason=='waiting_stdin'` (returns `error.code='needs_continue'` on user breakpoints); 'true': always continue; 'false': never continue."
             ),
         ] = "auto",
         until_idle_ms: Annotated[
@@ -353,15 +561,34 @@ def create_mcp_server(
             "reverse_continue",
             "reverse_step",
         ] = "continue",
-        until: str | None = None,
-        until_pc: str | None = None,
+        until: Annotated[
+            str | None,
+            Field(
+                description="Stop condition: `'waiting_stdin'` (aliases `'stdin'`, `'io'`) stops at the next `read(0)` via zero-SIGINT syscall_entry, or pass a symbol/address/line to run until."
+            ),
+        ] = None,
+        until_pc: Annotated[
+            str | None,
+            Field(
+                description="Optional target PC expression/address/symbol (e.g. `'main+0x20'`, `'pie+0x1234'`) to set a temporary breakpoint and run until."
+            ),
+        ] = None,
         until_stdin: Annotated[
             bool,
             Field(description="If true, stop on next `read(0, ...)` syscall entry without sending SIGINT."),
         ] = False,
-        until_output: str | None = None,
-        until_output_regex: str | None = None,
-        until_idle_ms: int | None = None,
+        until_output: Annotated[
+            str | None,
+            Field(description="Stop execution once this UTF-8 substring appears in inferior stdout."),
+        ] = None,
+        until_output_regex: Annotated[
+            str | None,
+            Field(description="Stop execution once this regex matches inferior stdout."),
+        ] = None,
+        until_idle_ms: Annotated[
+            int | None,
+            Field(description="Stop execution after inferior stdout is idle for this many milliseconds."),
+        ] = None,
         count: int = 1,
         timeout_ms: int = 10000,
         profile: Literal["minimal", "standard", "pwn", "source"] = "standard",
@@ -416,7 +643,7 @@ def create_mcp_server(
             "Never returns false-positive `ok=true` on empty/unmatched reads; timeout returns `ok=false, matched=false, timed_out=true`.\n"
             "- `expect_and_send`: waits for `expect_*` first (auto-continuing if needed), then writes `data`/`data_expr`.\n"
             "- `read_io`, `eval` (`expressions`), `inspect_context`, `inspect_memory`, `inspect_layout`, `inspect_heap`, `exec_raw`.\n"
-            "- Assertions & vars: `assert_output` (`contains`/`regex`/`step`), `assert_expr` (`expr`), `assert_mem` (`address`, `expected_hex`); "
+            "- Assertions & vars: `assert_output` (`contains`/`regex`/`step`), `assert_expr` (`expression`/`expr`), `assert_mem` (`address`, `equals_hex`/`expected_hex`); "
             "any step may attach `extract` (`{'name':'v','regex':'...','group':1,'type':'hex_int'|'str'|'u64_le'}` or `{'v':{...}}`).\n\n"
             "EXAMPLE\n"
             "`[{'op':'send','data':'1\\n'}, {'op':'expect','text':'choice: ','timeout_ms':3000}]`"
@@ -425,8 +652,10 @@ def create_mcp_server(
     async def debug_scenario(
         session_id: Annotated[str, Field(description="Debug session id.")],
         steps: Annotated[
-            list[dict[str, Any]],
-            Field(description="Non-empty list of step dicts, each with `'op'` and op-specific parameters."),
+            list[ScenarioStep],
+            Field(
+                description="Non-empty list of scenario step objects (each with `op` and op-specific fields like `data`, `text`, `encoding`, `expect_text`, `expect_regex`, `timeout_ms`, `auto_continue`)."
+            ),
         ],
         stop_on_error: Annotated[
             bool, Field(description="Stop executing remaining steps on the first failed step (default true).")
@@ -436,12 +665,13 @@ def create_mcp_server(
             Field(description="Optional initial scenario variables available to `data_expr` and `assert_expr`."),
         ] = None,
     ) -> dict[str, Any]:
+        step_dicts = [s.model_dump(exclude_none=True) for s in steps]
         return await _run_tool(
             "debug_scenario",
             mgr,
             lambda: mgr.run_scenario(
                 session_id,
-                steps,
+                step_dicts,
                 stop_on_error=stop_on_error,
                 initial_vars=initial_vars,
             ),
@@ -695,7 +925,10 @@ def create_mcp_server(
         symbol_files: list[str] | None = None,
         heap_start: str | None = None,
         heap_end: str | None = None,
-        save_snapshot: str | bool | None = None,
+        save_snapshot: Annotated[
+            SaveSnapshotOption,
+            Field(description="Optional snapshot label string to save for later `view='diff'` (pass `\"\"` for auto-numbered label)."),
+        ] = None,
         diff_from: str | None = None,
         include_empty: bool = False,
         table_count: int = 16,

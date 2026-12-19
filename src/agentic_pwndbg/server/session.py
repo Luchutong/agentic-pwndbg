@@ -438,6 +438,12 @@ class GdbSession:
                     }
                 if trigger.get("reason"):
                     resp["until_matched"] = trigger["reason"]
+                    if (
+                        method == protocol.METHOD_HEAP_TRACE
+                        and resp.get("stopped_reason") == "signal"
+                        and resp.get("signal") in (None, "SIGINT")
+                    ):
+                        resp["stopped_reason"] = trigger["reason"]
                 else:
                     resp["timed_out"] = True
                     resp["timeout_ms"] = timeout_ms
@@ -460,6 +466,12 @@ class GdbSession:
 
             if trigger.get("reason"):
                 resp["until_matched"] = trigger["reason"]
+                if (
+                    method == protocol.METHOD_HEAP_TRACE
+                    and resp.get("stopped_reason") == "signal"
+                    and resp.get("signal") in (None, "SIGINT")
+                ):
+                    resp["stopped_reason"] = trigger["reason"]
             self._sync_metadata_and_io(
                 method,
                 resp,
@@ -482,6 +494,7 @@ class GdbSession:
         io_drain_max_bytes: int = 8192,
         prior_stdout: bytes = b"",
     ) -> None:
+        stop_kind = resp.get("stop_reason") or resp.get("stopped_reason")
         pid = resp.get("inferior_pid")
         if isinstance(pid, int) and pid > 0:
             self.inferior_pid = pid
@@ -489,7 +502,7 @@ class GdbSession:
                 self.inferior_state = "paused"
         elif resp.get("alive") is False:
             self.inferior_pid = None
-            self.inferior_state = "exited" if resp.get("stop_reason") == "exited" else "not_started"
+            self.inferior_state = "exited" if stop_kind == "exited" else "not_started"
 
         if method in (
             protocol.METHOD_RUN,
@@ -499,13 +512,13 @@ class GdbSession:
         ):
             paused_reason = resp.get("paused_reason")
             if not paused_reason:
-                if resp.get("alive") is False and resp.get("stop_reason") == "exited":
+                if resp.get("alive") is False and stop_kind == "exited":
                     paused_reason = "exited"
-                elif resp.get("waiting") == "stdin" or resp.get("stop_reason") == "waiting_stdin":
+                elif resp.get("waiting") == "stdin" or stop_kind == "waiting_stdin":
                     paused_reason = "waiting_stdin"
-                elif resp.get("stop_reason") == "breakpoint":
+                elif stop_kind == "breakpoint":
                     paused_reason = "breakpoint"
-                elif resp.get("stop_reason") == "signal":
+                elif stop_kind == "signal":
                     paused_reason = "signal"
                 elif resp.get("alive") is True:
                     paused_reason = "stopped"

@@ -262,6 +262,16 @@ def test_v051_symbolic_bins_omit_empty_and_respect_limit(manager: SessionManager
     assert bins_default["bins"]["largebins"] == {}
     assert len(bins_default["bins"]["tcache"]) == 1
     assert len(bins_default["bins"]["unsortedbin"]) == 1
+    # v0.5.3: symbolic chains must strip main_arena bin-head sentinel and trailing 0x0
+    unsorted_entry = next(iter(bins_default["bins"]["unsortedbin"].values()))
+    assert "0x0" not in unsorted_entry["fd_chain"]
+    assert len(unsorted_entry["fd_chain"]) == 1
+    if "bk_chain" in unsorted_entry:
+        assert "0x0" not in unsorted_entry["bk_chain"]
+        assert len(unsorted_entry["bk_chain"]) == 1
+    tcache_entry = next(iter(bins_default["bins"]["tcache"].values()))
+    assert "0x0" not in tcache_entry["fd_chain"]
+    assert len(tcache_entry["fd_chain"]) >= 1
 
     # Summary non_empty_bins counts must match real non-empty buckets (not 64/10/62/63!)
     summary = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "summary"})
@@ -353,5 +363,42 @@ def test_v052_full_path_zero_sigint_expect_scenario_and_restart_run(
     assert restarted.get("signal") is None
     assert restarted["stdout_offset_mode"] == "session_global"
     assert "MENU>" in restarted.get("stdout_text_preview", "")
+
+
+def test_v053_heap_trace_idle_stop_reports_waiting_stdin_and_consistent_reason(
+    manager: SessionManager,
+) -> None:
+    """debug_heap_trace stopped by until_idle_ms while blocked on stdin aligns stopped_reason and paused_reason."""
+    target = str(BIN_DIR / "target_interactive")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        args=["--loop"],
+        gdbinit_mode="pwndbg_only",
+        auto_run="false",
+    )
+    assert started["ok"] is True
+    assert started.get("inferior_pid") is None
+    session = manager.get_session(started["session_id"])
+
+    tr = session.call(
+        protocol.METHOD_HEAP_TRACE,
+        {
+            "max_events": 50,
+            "start_action": "run",
+            "ops": ["malloc", "free"],
+            "skip_loader": True,
+        },
+        timeout_ms=5000,
+        interrupt_on_timeout=True,
+        until_idle_ms=250,
+    )
+    assert tr["ok"] is True
+    assert tr.get("until_matched") == "until_idle_ms"
+    assert tr.get("stopped_reason") == "until_idle_ms"
+    assert tr.get("paused_reason") == "waiting_stdin"
+    assert tr.get("waiting") == "stdin"
+    assert isinstance(tr.get("has_tcache"), bool)
+
 
 

@@ -465,6 +465,14 @@ class SessionManager:
             out["warnings"] = warnings
 
         # Optional auto_run on launch so caller gets a live inferior_pid & initial prompt in 1 call
+        if isinstance(auto_run, str):
+            low_ar = auto_run.strip().lower()
+            if low_ar in ("false", "0", "no", "none", "off", ""):
+                auto_run = False
+            elif low_ar in ("true", "1", "yes"):
+                auto_run = "until_stdin"
+            else:
+                auto_run = low_ar
         if auto_run and mode == "launch":
             run_mode = "until_stdin" if auto_run is True else str(auto_run)
             if run_mode not in ("until_stdin", "run", "start", "starti"):
@@ -1199,7 +1207,11 @@ class SessionManager:
                 raw = step_outputs.get(target_idx, b"")
                 source = f"step_{target_idx}"
             else:
-                if step.get("auto_continue"):
+                step_ac = step.get("auto_continue")
+                should_ac = step_ac is True or (
+                    isinstance(step_ac, str) and step_ac.strip().lower() in ("true", "1", "yes")
+                )
+                if should_ac:
                     cont = session.call(
                         protocol.METHOD_RUN,
                         {"action": "continue", "profile": "minimal"},
@@ -1237,7 +1249,7 @@ class SessionManager:
                 passed = bool(re.search(str(step["regex"]).encode("utf-8"), raw, re.DOTALL))
             return {"ok": passed, "assertion": "assert_output", "source": source, "passed": passed, **extra_io}
         if op == "assert_expr":
-            expr = str(step.get("expression") or "").strip()
+            expr = str(step.get("expression") or step.get("expr") or "").strip()
             if not expr:
                 raise ValueError("'assert_expr' requires 'expression'")
             # Substitute known scalar `scenario_vars` cleanly, and support pure-Python var expressions directly
@@ -1287,7 +1299,9 @@ class SessionManager:
             return {"ok": passed, "assertion": "assert_expr", "source": "gdb", "passed": passed, "actual": item}
         if op == "assert_mem":
             addr = step.get("address")
-            expected_hex = step.get("equals_hex")
+            expected_hex = (
+                step.get("equals_hex") if step.get("equals_hex") is not None else step.get("expected_hex")
+            )
             if not addr or not expected_hex:
                 raise ValueError("'assert_mem' requires 'address' and 'equals_hex'")
             clean_hex = re.sub(r"\s+", "", str(expected_hex).removeprefix("0x"))

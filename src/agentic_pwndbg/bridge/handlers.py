@@ -1305,7 +1305,48 @@ class BridgeDispatcher:
             except Exception:
                 return None, ""
 
-        def _tcache_idx_for_size(chunk_size: int | None) -> int | None:
+        cached_glibc_ver: str | None = None
+        cached_has_tcache: bool | None = None
+        cached_libc_key: tuple[str, ...] | None = None
+
+        def _resolve_glibc_tcache(mappings: list[dict[str, Any]] | None = None) -> tuple[str | None, bool]:
+            nonlocal cached_glibc_ver, cached_has_tcache, cached_libc_key
+            libc_key = tuple(
+                sorted(
+                    {
+                        str(m.get("objfile") or "")
+                        for m in (mappings or [])
+                        if (m.get("objfile") or "").rsplit("/", 1)[-1].lower().startswith(("libc.so", "libc-"))
+                    }
+                )
+            )
+            if cached_has_tcache is not None and (cached_glibc_ver is not None or libc_key == cached_libc_key):
+                return cached_glibc_ver, cached_has_tcache
+            from agentic_pwndbg.bridge import heap_nosym as nosym
+
+            ver = pwn._detect_glibc_version()
+            if ver is None and mappings:
+                for m in mappings:
+                    obj = m.get("objfile") or ""
+                    base = obj.rsplit("/", 1)[-1]
+                    if base.lower().startswith(("libc.so", "libc-")):
+                        mv = re.search(r"libc-(\d+\.\d+(?:[-.\w]+)?)", base)
+                        if mv:
+                            ver = mv.group(1)
+                            break
+            has_tc = nosym.has_tcache_support(ver)
+            if ver is not None or libc_key:
+                cached_glibc_ver = ver
+                cached_has_tcache = has_tc
+                cached_libc_key = libc_key
+            return ver, has_tc
+
+        def _tcache_idx_for_size(
+            chunk_size: int | None, mappings: list[dict[str, Any]] | None = None
+        ) -> int | None:
+            _, has_tc = _resolve_glibc_tcache(mappings)
+            if not has_tc:
+                return None
             if chunk_size is None or chunk_size < 2 * ptrsize:
                 return None
             step = 2 * ptrsize
@@ -1320,19 +1361,12 @@ class BridgeDispatcher:
                 from agentic_pwndbg.bridge import heap_nosym as nosym
 
                 mappings = fb.get_vmmap()
+                glibc_ver, has_tc = _resolve_glibc_tcache(mappings)
+                if not has_tc:
+                    return None
                 hr = pwn._find_heap_region(mappings)
                 if hr is None:
                     return None
-                glibc_ver = None
-                for m in mappings:
-                    obj = m.get("objfile") or ""
-                    if "libc" in obj.rsplit("/", 1)[-1]:
-                        mv = re.search(r"(\d+\.\d+(?:[-.\w]+)?)", obj)
-                        if mv:
-                            glibc_ver = mv.group(1)
-                            break
-                if glibc_ver is None:
-                    glibc_ver = pwn._detect_glibc_version()
                 tc = nosym.inspect_tcache(
                     fb.read_memory,
                     hr[0],
@@ -1435,6 +1469,9 @@ class BridgeDispatcher:
                     ):
                         rec["allocator"] = "rtld_minimal"
 
+                if not cur_is_loader:
+                    _resolve_glibc_tcache(mappings)
+
                 if self.op_name == "malloc":
                     sz = _read_arg(0)
                     if cur_is_loader:
@@ -1502,7 +1539,7 @@ class BridgeDispatcher:
                             hdr = fb.read_memory(ptr - ptrsize, ptrsize)
                             csize = int.from_bytes(hdr, endian) & ~7
                             rec["chunk_size"] = hex(csize)
-                            tidx = _tcache_idx_for_size(csize)
+                            tidx = _tcache_idx_for_size(csize, mappings)
                             if tidx is not None:
                                 rec["tcache_idx"] = tidx
                         except Exception:
@@ -1522,20 +1559,34 @@ class BridgeDispatcher:
                         bp.delete()
                 except Exception:
                     pass
-            reason = (
-                "max_events_reached"
-                if len(events) >= max_events
-                else self.state.last_stop_event.get("stop_reason", "stopped")
-            )
+            alive = fb.is_process_alive()
+            last_stop = self.state.last_stop_event
+            raw_stop_reason = last_stop.get("stop_reason", "stopped")
+            reason = "max_events_reached" if len(events) >= max_events else raw_stop_reason
+            glibc_ver_out, has_tcache_out = _resolve_glibc_tcache(fb.get_vmmap() if alive else None)
             res: dict[str, Any] = {
                 "event_count": len(events),
                 "max_events": max_events,
                 "stopped_reason": reason,
-                "alive": fb.is_process_alive(),
+                "stop_reason": raw_stop_reason,
+                "alive": alive,
                 "inferior_pid": fb.get_inferior_pid(),
                 "skip_loader": skip_loader,
+                "has_tcache": has_tcache_out,
                 "events": events,
             }
+            if glibc_ver_out:
+                res["glibc_version"] = glibc_ver_out
+            if alive and reason == "signal":
+                sig = last_stop.get("signal")
+                if sig:
+                    res["signal"] = sig
+                if sig in (None, "SIGINT"):
+                    waiting_hint = pwn.detect_stdin_block_hint()
+                    if waiting_hint:
+                        res["waiting"] = "stdin"
+                        res["paused_reason"] = "waiting_stdin"
+                        res["waiting_mechanism"] = "sigint_fallback"
             if skipped_loader > 0:
                 res["skipped_loader"] = skipped_loader
             if caller_filter:
@@ -1908,8 +1959,9 @@ class BridgeDispatcher:
                 "diff_from": str(diff_from),
                 **diff_res,
             }
-            if params.get("save_snapshot"):
-                snap_id = self._save_heap_snapshot(params.get("save_snapshot"), new_snap)
+            snap_req = params.get("save_snapshot")
+            if snap_req is True or isinstance(snap_req, str):
+                snap_id = self._save_heap_snapshot(snap_req, new_snap)
                 out["snapshot_id"] = snap_id
             return out
 
@@ -1935,11 +1987,12 @@ class BridgeDispatcher:
             except Exception:
                 pass
 
-        if params.get("save_snapshot") and res.get("initialized", True) and not res.get("error"):
+        snap_req = params.get("save_snapshot")
+        if (snap_req is True or isinstance(snap_req, str)) and res.get("initialized", True) and not res.get("error"):
             snap_chunks = res.get("chunks") if view == "chunks" else pwn.inspect_heap(view="chunks", limit=512).get("chunks", [])
             snap_tcache = res.get("tcache") if view == "tcache" else pwn.inspect_heap(view="tcache").get("tcache", {})
             snap_id = self._save_heap_snapshot(
-                params.get("save_snapshot"),
+                snap_req,
                 {"chunks": snap_chunks or [], "tcache": snap_tcache or {}},
             )
             res["snapshot_id"] = snap_id

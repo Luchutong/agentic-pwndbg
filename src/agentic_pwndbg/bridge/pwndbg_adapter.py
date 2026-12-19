@@ -461,13 +461,41 @@ def _detect_glibc_version() -> str | None:
                 return ".".join(str(x) for x in v)
         except Exception:
             pass
-    # Fallback: parse libc path in vmmap (e.g. libc-2.31.so or 2.31-0ubuntu9.9)
+    # Fallback: parse libc path in vmmap (e.g. libc-2.31.so or 2.31-0ubuntu9.9) or bounded local target libc banner scan
+    import os
+
+    libc_paths: list[str] = []
     for m in get_vmmap():
         obj = m.get("objfile") or ""
-        if "libc" in obj.rsplit("/", 1)[-1]:
-            m_ver = re.search(r"(\d+\.\d+(?:[-.\w]+)?)", obj)
+        base = obj.rsplit("/", 1)[-1]
+        base_low = base.lower()
+        if base_low.startswith(("libc.so", "libc-")):
+            if obj not in libc_paths:
+                libc_paths.append(obj)
+            m_ver = re.search(r"libc-(\d+\.\d+(?:[-.\w]+)?)", base)
             if m_ver:
                 return m_ver.group(1)
+    pid = fb.get_inferior_pid()
+    is_local_target = bool(pid and os.path.exists(f"/proc/{pid}/exe"))
+    if is_local_target and pid is not None:
+        for lp in libc_paths:
+            if not lp.startswith("/"):
+                continue
+            target_lp = f"/proc/{pid}/root{lp}"
+            if not os.path.isfile(target_lp):
+                continue
+            try:
+                with open(target_lp, "rb") as fh:
+                    blob = fh.read(8 * 1024 * 1024)
+                m_ban = re.search(rb"GNU C Library[^\x00]{0,120}?release version (\d+\.\d+)", blob)
+                if m_ban:
+                    return m_ban.group(1).decode("ascii")
+            except Exception:
+                pass
+    for lp in libc_paths:
+        m_ver = re.search(r"(\d+\.\d+(?:[-.\w]+)?)", lp)
+        if m_ver:
+            return m_ver.group(1)
     return None
 
 
@@ -976,17 +1004,75 @@ def inspect_heap(
     return {"supported": True, "error": f"Unknown heap view: {view!r}"}
 
 
-def _chain_has_entries(chain: list[Any]) -> bool:
-    for item in chain:
-        if isinstance(item, int):
-            if item != 0:
-                return True
-        elif isinstance(item, str):
-            if item.strip().lower() not in ("", "0", "0x0"):
-                return True
-        elif item is not None:
-            return True
-    return False
+def _parse_chain_int(item: Any) -> int | None:
+    if isinstance(item, int):
+        return item
+    if isinstance(item, str):
+        s = item.strip()
+        if not s:
+            return None
+        try:
+            return int(s, 0)
+        except ValueError:
+            return None
+    return None
+
+
+def _circular_bin_sentinel_resolver(
+    allocator: Any,
+    arena: Any,
+    bin_kind: str,
+) -> Any:
+    """Return a `key -> exact bin_at(index) sentinel address` resolver for circular arena bins."""
+    if bin_kind not in ("unsortedbin", "smallbins", "largebins") or arena is None:
+        return None
+    try:
+        ptrsize = int(fb.get_arch_info()["ptrsize"])
+        gdb_val = getattr(arena, "_gdbValue", None)
+        if gdb_val is None:
+            return None
+        bins_base = int(gdb_val["bins"].address) - (ptrsize * 2)
+    except Exception:
+        return None
+
+    min_chunk = int(getattr(allocator, "min_chunk_size", 4 * ptrsize))
+    align = int(getattr(allocator, "malloc_alignment", 2 * ptrsize))
+
+    def _resolve(key: Any) -> int | None:
+        if bin_kind == "unsortedbin":
+            return bins_base
+        if bin_kind == "smallbins" and isinstance(key, int) and align > 0:
+            idx = 2 + (key - min_chunk) // align
+            if 2 <= idx <= 63:
+                return bins_base + ((idx - 1) * ptrsize * 2)
+        if bin_kind == "largebins" and isinstance(key, int):
+            idx = 64 + key
+            if 64 <= idx <= 126:
+                return bins_base + ((idx - 1) * ptrsize * 2)
+        return None
+
+    return _resolve
+
+
+def _clean_bin_chain(
+    chain: list[Any],
+    *,
+    sentinel_addr: int | None = None,
+    is_corrupted: bool = False,
+) -> list[str]:
+    items = list(chain[:24])
+    if is_corrupted:
+        return [hex(int(x)) if isinstance(x, int) else str(x) for x in items]
+    while items and _parse_chain_int(items[-1]) == 0:
+        items.pop()
+    if sentinel_addr is not None:
+        while items and _parse_chain_int(items[-1]) == sentinel_addr:
+            items.pop()
+        while items and _parse_chain_int(items[0]) == sentinel_addr:
+            items.pop(0)
+        while items and _parse_chain_int(items[-1]) == 0:
+            items.pop()
+    return [hex(int(x)) if isinstance(x, int) else str(x) for x in items]
 
 
 def _serialize_bins_collection(
@@ -994,6 +1080,7 @@ def _serialize_bins_collection(
     *,
     include_empty: bool = False,
     limit: int | None = None,
+    sentinel_resolver: Any = None,
 ) -> tuple[dict[str, Any], bool]:
     if bins_obj is None:
         return {}, False
@@ -1007,7 +1094,18 @@ def _serialize_bins_collection(
         bk_chain = getattr(b, "bk_chain", None) or []
         count = getattr(b, "count", None)
         is_corrupted = bool(getattr(b, "is_corrupted", False))
-        has_entries = _chain_has_entries(fd_chain) or _chain_has_entries(bk_chain)
+        expected_sentinel = sentinel_resolver(size_or_key) if sentinel_resolver is not None else None
+        fd_clean = _clean_bin_chain(
+            fd_chain,
+            sentinel_addr=expected_sentinel,
+            is_corrupted=is_corrupted,
+        )
+        bk_clean = _clean_bin_chain(
+            bk_chain,
+            sentinel_addr=expected_sentinel,
+            is_corrupted=is_corrupted,
+        )
+        has_entries = bool(fd_clean) or bool(bk_clean)
         is_empty = not is_corrupted and not count and not has_entries
         if is_empty and not include_empty:
             continue
@@ -1015,13 +1113,11 @@ def _serialize_bins_collection(
             truncated = True
             break
         key_str = hex(size_or_key) if isinstance(size_or_key, int) else str(size_or_key)
-        entry: dict[str, Any] = {
-            "fd_chain": [hex(int(x)) if isinstance(x, int) else str(x) for x in fd_chain[:24]],
-        }
+        entry: dict[str, Any] = {"fd_chain": fd_clean}
         if count is not None:
             entry["count"] = int(count)
-        if bk_chain:
-            entry["bk_chain"] = [hex(int(x)) if isinstance(x, int) else str(x) for x in bk_chain[:24]]
+        if bk_clean or (bk_chain and include_empty):
+            entry["bk_chain"] = bk_clean
         if is_corrupted:
             entry["corrupted"] = True
         result[key_str] = entry
@@ -1030,6 +1126,7 @@ def _serialize_bins_collection(
 
 def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
     arena = allocator.main_arena
+    arena_addr = int(arena.address) if arena is not None else None
     top_addr = None
     top_size = None
     try:
@@ -1049,7 +1146,11 @@ def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
     ):
         try:
             col = getter()
-            serialized, _ = _serialize_bins_collection(col, include_empty=False)
+            serialized, _ = _serialize_bins_collection(
+                col,
+                include_empty=False,
+                sentinel_resolver=_circular_bin_sentinel_resolver(allocator, arena, name),
+            )
             bin_counts[name] = len(serialized)
         except Exception:
             bin_counts[name] = 0
@@ -1059,7 +1160,7 @@ def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
         "initialized": True,
         "glibc_version": glibc_ver,
         "allocator": type(allocator).__name__,
-        "main_arena": hex(int(arena.address)) if arena is not None else None,
+        "main_arena": hex(arena_addr) if arena_addr is not None else None,
         "top_chunk": {"addr": hex(top_addr), "size": top_size} if top_addr is not None else None,
         "non_empty_bins": bin_counts,
     }
@@ -1076,6 +1177,7 @@ def _heap_bins(
     from agentic_pwndbg.bridge import heap_nosym as nosym
 
     arena = allocator.main_arena
+    has_tcache = nosym.has_tcache_support(glibc_ver)
     requested = set(nosym.normalize_bin_types(bin_types))
     getters = {
         "tcache": lambda: allocator.tcachebins(None),
@@ -1089,10 +1191,16 @@ def _heap_bins(
     for name in ("tcache", "fastbins", "unsortedbin", "smallbins", "largebins"):
         if name not in requested:
             continue
+        if name == "tcache" and not has_tcache:
+            bins_out[name] = {}
+            continue
         try:
             col = getters[name]()
             serialized, was_trunc = _serialize_bins_collection(
-                col, include_empty=include_empty, limit=limit
+                col,
+                include_empty=include_empty,
+                limit=limit,
+                sentinel_resolver=_circular_bin_sentinel_resolver(allocator, arena, name),
             )
             bins_out[name] = serialized
             if was_trunc:
@@ -1101,6 +1209,7 @@ def _heap_bins(
             bins_out[name] = {"error": str(exc)}
     out: dict[str, Any] = {
         "supported": True,
+        "has_tcache": has_tcache,
         "initialized": True,
         "glibc_version": glibc_ver,
         "bins": bins_out,
@@ -1329,25 +1438,27 @@ def get_libc_info() -> dict[str, Any]:
     return out_libc
 
 
+_STDIN_FUNC_RE = re.compile(
+    r"^(?:__gi_)?(?:__)?(?:libc_)?(?:read(?:_nocancel)?|fgets|getchar|getline|getdelim|gets|"
+    r"(?:__isoc\d+_)?(?:v)?scanf|_io_(?:new_)?file_underflow|_io_default_uflow)(?:@.*)?$",
+    re.IGNORECASE,
+)
+
+
+def _is_stdin_read_frame(func_name: str) -> bool:
+    name = (func_name or "").strip()
+    if not name or "thread" in name.lower():
+        return False
+    return bool(_STDIN_FUNC_RE.match(name))
+
+
 def detect_stdin_block_hint() -> str | None:
     """Detect whether the stopped inferior is likely blocked waiting on stdin (fd 0)."""
     if not fb.is_process_alive():
         return None
     bt = fb.get_backtrace(limit=5)
-    stdin_funcs = (
-        "__GI___libc_read",
-        "__libc_read",
-        "read",
-        "fgets",
-        "_IO_file_underflow",
-        "__isoc99_scanf",
-        "__isoc23_scanf",
-        "scanf",
-        "getchar",
-        "getline",
-    )
     func_names = [f.get("func", "") for f in bt]
-    if any(any(sf in fn for sf in stdin_funcs) for fn in func_names):
+    if any(_is_stdin_read_frame(fn) for fn in func_names):
         regs = fb.get_registers()
         # On x86_64 Linux syscall read(fd=rdi, ...), fd == 0 means stdin;
         # On aarch64, x0 == 0.
