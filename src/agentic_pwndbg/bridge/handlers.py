@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import array
 import base64
+import fcntl
 import fnmatch
 import os
 import re
 import shlex
+import termios
 import threading
 import traceback
 from typing import Any
@@ -29,6 +32,25 @@ class AsyncWaitToken:
 
     def __init__(self, finalize_fn: Any) -> None:
         self.finalize_fn = finalize_fn
+
+
+class _AgenticStdinEmptyFunc(gdb.Function):
+    """GDB convenience function `$agentic_stdin_empty()` -> 1 if slave PTY input queue is empty."""
+
+    def __init__(self, state: BridgeState) -> None:
+        super().__init__("agentic_stdin_empty")
+        self._state = state
+
+    def invoke(self) -> int:
+        fd = self._state.inferior_tty_probe_fd
+        if fd is None:
+            return 1
+        try:
+            buf = array.array("i", [0])
+            fcntl.ioctl(fd, termios.FIONREAD, buf)
+            return 1 if buf[0] == 0 else 0
+        except OSError:
+            return 1
 
 
 class BridgeState:
@@ -54,7 +76,23 @@ class BridgeState:
         self.heap_snap_seq: int = 0
         self.exec_detected: bool = False
         self.shutdown_requested: bool = False
+        self.inferior_tty: str | None = None
+        self.inferior_tty_probe_fd: int | None = None
+        self._stdin_empty_fn: Any = None
+        try:
+            self._stdin_empty_fn = _AgenticStdinEmptyFunc(self)
+        except Exception:
+            self._stdin_empty_fn = None
         self._install_event_hooks()
+
+    def close_tty_probe(self) -> None:
+        fd = self.inferior_tty_probe_fd
+        self.inferior_tty_probe_fd = None
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
     def _install_event_hooks(self) -> None:
         gdb.events.stop.connect(self._on_stop)
@@ -322,6 +360,7 @@ class BridgeDispatcher:
 
     def handle_shutdown(self, params: dict[str, Any]) -> dict[str, Any]:
         self.state.shutdown_requested = True
+        self.state.close_tty_probe()
         try:
             if fb.is_process_alive():
                 if self.state.session_mode in ("attach", "remote", "rr_replay"):
@@ -379,7 +418,16 @@ class BridgeDispatcher:
             gdb.execute(f"set cwd {gdb_cwd}", to_string=True)
 
         if inferior_tty:
-            gdb_tty = str(inferior_tty).replace("\\", "\\\\").replace(" ", "\\ ")
+            tty_str = str(inferior_tty)
+            self.state.inferior_tty = tty_str
+            self.state.close_tty_probe()
+            try:
+                self.state.inferior_tty_probe_fd = os.open(
+                    tty_str, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+                )
+            except OSError:
+                self.state.inferior_tty_probe_fd = None
+            gdb_tty = tty_str.replace("\\", "\\\\").replace(" ", "\\ ")
             gdb.execute(f"set inferior-tty {gdb_tty}", to_string=True)
 
         follow_fork = params.get("follow_fork_mode") or "parent"
@@ -757,6 +805,7 @@ class BridgeDispatcher:
             arch_info = fb.get_arch_info()
             arch_name = str(arch_info.get("arch") or "").lower()
             ptrsize = int(arch_info.get("ptrsize") or 8)
+            empty_check = " && $agentic_stdin_empty()" if self.state._stdin_empty_fn is not None else ""
             if "aarch64" in arch_name or "arm64" in arch_name:
                 # On AArch64, x0 holds fd on entry AND return value on exit (0 on EOF), so a bare
                 # `catch syscall read` condition `$x0 == 0` would false-trigger on non-stdin EOF.
@@ -764,7 +813,7 @@ class BridgeDispatcher:
                 before_ids = {bp.number for bp in (gdb.breakpoints() or ())}
                 for sym in ("__libc_read", "read"):
                     try:
-                        gdb.execute(f"break {sym} if $x0 == 0", to_string=True)
+                        gdb.execute(f"break {sym} if ($x0 == 0{empty_check})", to_string=True)
                         after_bps = gdb.breakpoints() or ()
                         new_bp = next((bp for bp in after_bps if bp.number not in before_ids), None)
                         if new_bp is not None:
@@ -780,9 +829,9 @@ class BridgeDispatcher:
             if new_bp is None:
                 return None
             if ptrsize == 4 and ("i386" in arch_name or "x86" in arch_name):
-                cond = "($ebx == 0 && (int)$eax == -38)"
+                cond = f"($ebx == 0 && (int)$eax == -38{empty_check})"
             else:
-                cond = "($rdi == 0 && (long)$rax == -38)"
+                cond = f"($rdi == 0 && (long)$rax == -38{empty_check})"
             try:
                 new_bp.condition = cond
             except Exception:
@@ -813,7 +862,17 @@ class BridgeDispatcher:
         if action == "continue_until_stdin":
             action = "continue"
             until_stdin = True
-        until = params.get("until") or params.get("until_pc")
+        raw_until = params.get("until")
+        raw_until_pc = params.get("until_pc")
+        if raw_until_pc is None and isinstance(raw_until, str) and raw_until.strip().lower() in (
+            "waiting_stdin",
+            "stdin",
+            "io",
+        ):
+            until_stdin = True
+            until = None
+        else:
+            until = raw_until_pc if raw_until_pc is not None else raw_until
         count = max(1, int(params.get("count") or 1))
         profile = str(params.get("profile") or "standard")
         full_regs = bool(params.get("full_regs", False))

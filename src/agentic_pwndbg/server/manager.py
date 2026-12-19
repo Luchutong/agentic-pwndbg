@@ -490,21 +490,34 @@ class SessionManager:
                     self._sessions.pop(session.session_id, None)
                 session.close()
                 raise
-            out["initial_run"] = initial_run
+            if initial_run.get("ok") is False:
+                out["ok"] = False
+                if "error" in initial_run:
+                    out["error"] = initial_run["error"]
             if initial_run.get("inferior_pid"):
                 out["inferior_pid"] = initial_run["inferior_pid"]
             for field in (
+                "alive",
+                "stop_reason",
+                "pc",
+                "location",
                 "inferior_state",
                 "paused_reason",
                 "needs_continue",
                 "waiting",
                 "waiting_mechanism",
+                "timed_out",
                 "stdout_b64",
                 "stdout_hex",
+                "stdout_offset",
+                "stdout_len",
+                "stdout_truncated",
                 "stdout_text_preview",
             ):
                 if field in initial_run:
                     out[field] = initial_run[field]
+            if initial_run.get("warnings"):
+                out["warnings"] = list(out.get("warnings") or []) + list(initial_run["warnings"])
         return out
 
     @staticmethod
@@ -637,7 +650,11 @@ class SessionManager:
                 )
             run_res = session.call(
                 protocol.METHOD_RUN,
-                {"action": "continue", "profile": "minimal"},
+                {
+                    "action": "continue",
+                    "until_stdin": (not has_expect) and (until_idle_ms is None),
+                    "profile": "minimal",
+                },
                 timeout_ms=max(expect_timeout_ms, continue_timeout_ms)
                 if not has_expect
                 else expect_timeout_ms,
@@ -771,6 +788,7 @@ class SessionManager:
                 )
                 if res.get("ok", True):
                     res["recovered_gdb"] = False
+                    res["stdout_offset_mode"] = "session_global"
                     return res
             except Exception:
                 pass
@@ -790,6 +808,7 @@ class SessionManager:
                 "recovered_gdb": True,
                 "alive": False,
                 "stop_reason": "ready",
+                "stdout_offset_mode": "reset_on_recovery",
                 "profile": recreated.get("profile", {}),
             }
 
@@ -807,6 +826,7 @@ class SessionManager:
         )
         run_res["restarted"] = True
         run_res["recovered_gdb"] = True
+        run_res["stdout_offset_mode"] = "reset_on_recovery"
         return run_res
 
     def run_scenario(

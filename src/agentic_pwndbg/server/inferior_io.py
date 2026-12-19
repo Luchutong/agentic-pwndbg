@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import array
 import base64
+import fcntl
 import os
 import pty
 import re
 import select
+import termios
 import threading
 import time
 import tty
@@ -140,6 +143,17 @@ class InferiorIO:
                     if remaining <= 0:
                         break
                     select.select([], [self._master_fd], [], min(_POLL_INTERVAL, remaining))
+        if written > 0 and not self._closed.is_set():
+            flush_deadline = time.monotonic() + 0.005
+            buf = array.array("i", [0])
+            while time.monotonic() < flush_deadline:
+                try:
+                    fcntl.ioctl(self._slave_fd, termios.FIONREAD, buf)
+                    if buf[0] > 0:
+                        break
+                except OSError:
+                    break
+                time.sleep(0.0005)
         return written
 
     def _has_output(self) -> bool:

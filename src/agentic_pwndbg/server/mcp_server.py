@@ -199,6 +199,7 @@ def create_mcp_server(
             "Cleanly restart the target process inside an existing session (even after exit or execve), preserving "
             "`libc_path`/`ld_path`/`symbol_files`/auto-matched `.debug` symbols/`env`/`main_arena_addr`. "
             "Supports `start_action='until_stdin'` to stop at the first stdin read without SIGINT. "
+            "PTY `stdout_offset` is monotonic across restarts (`stdout_offset_mode='session_global'`). "
             "If GDB desynchronized or crashed, automatically recycles GDB under the same `session_id`."
         ),
     )
@@ -273,7 +274,7 @@ def create_mcp_server(
         ] = "auto",
         until_idle_ms: Annotated[
             int | None,
-            Field(description="When continuing without `expect_*`, stop once stdout is idle for this many ms (default 150)."),
+            Field(description="Optional idle-output cutoff in ms; when omitted, `auto_continue` stops cleanly at the next `read(0)` via zero-SIGINT syscall entry instead of waiting for idle SIGINT."),
         ] = None,
         continue_timeout_ms: Annotated[
             int, Field(description="Max ms to let the inferior run when continuing without `expect_*` (default 5000).")
@@ -317,8 +318,9 @@ def create_mcp_server(
             "`step_in`, `step_over`, `stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, "
             "`reverse_continue`, `reverse_step`).\n\n"
             "STOP CONDITIONS & STATE\n"
-            "- `action='continue_until_stdin'` (or `until_stdin=True` with `run`/`continue`): uses a temporary GDB "
-            "syscall entry catchpoint on `read(0, ...)` to stop the instant stdin is requested with ZERO SIGINT churn.\n"
+            "- `action='continue_until_stdin'` (or `until_stdin=True`, or `until='waiting_stdin'`|`'stdin'`|`'io'`): uses a "
+            "temporary GDB syscall entry catchpoint on `read(0, ...)` (when the slave PTY queue is empty) to stop the instant "
+            "stdin is requested with ZERO SIGINT churn.\n"
             "- Event-driven output stops: `until` / `until_pc`, `until_output`, `until_output_regex`, `until_idle_ms`.\n"
             "- Always returns structured `inferior_state`, `paused_reason` (`'waiting_stdin'`|`'breakpoint'`|`'signal'`|`'exited'`), "
             "and `needs_continue`; ultra-compact snapshot when `paused_reason=='waiting_stdin'`."
@@ -373,7 +375,8 @@ def create_mcp_server(
                 protocol.METHOD_RUN,
                 {
                     "action": action,
-                    "until": until or until_pc,
+                    "until": until,
+                    "until_pc": until_pc,
                     "until_stdin": until_stdin,
                     "count": count,
                     "profile": profile,

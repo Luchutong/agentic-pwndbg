@@ -44,6 +44,7 @@ def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
         auto_run=True,
     )
     assert started["ok"] is True
+    assert "initial_run" not in started
     assert isinstance(started["inferior_pid"], int) and started["inferior_pid"] > 0
     assert started["paused_reason"] == "waiting_stdin"
     assert started["waiting"] == "stdin"
@@ -78,11 +79,11 @@ def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
     assert blocked["needs_continue"] is True
     assert blocked["bytes_written"] == 0
 
-    # 4. continue_until_stdin from main reaches read(0) cleanly without SIGINT
+    # 4. debug_run(action="continue", until="waiting_stdin") reaches read(0) via syscall_entry (zero SIGINT)
     session = manager.get_session(sid)
     to_stdin = session.call(
         protocol.METHOD_RUN,
-        {"action": "continue_until_stdin", "profile": "minimal"},
+        {"action": "continue", "until": "waiting_stdin", "profile": "minimal"},
         timeout_ms=5000,
         interrupt_on_timeout=True,
     )
@@ -108,6 +109,7 @@ def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
     assert restarted_stdin["ok"] is True
     assert restarted_stdin["paused_reason"] == "waiting_stdin"
     assert restarted_stdin["waiting_mechanism"] == "syscall_entry"
+    assert restarted_stdin["stdout_offset_mode"] == "session_global"
 
     miss = manager.io_interact(
         sid,
@@ -226,3 +228,56 @@ def test_v05_raw_memory_libc_build_id_and_heuristic_main_arena(manager: SessionM
     assert bins.get("main_arena") is not None
     assert bins.get("main_arena_method") in ("malloc_hook_anchor", "top_chunk_scan")
     assert len(bins["bins"]["unsortedbin"]) >= 1
+
+
+def test_v051_symbolic_bins_omit_empty_and_respect_limit(manager: SessionManager) -> None:
+    """Symbolic inspect_heap(view='bins') must omit empty ['0x0'] buckets by default and honor limit."""
+    target = str(BIN_DIR / "target_heap")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        gdbinit_mode="pwndbg_only",
+    )
+    assert started["ok"] is True
+    session = manager.get_session(started["session_id"])
+
+    session.call(
+        protocol.METHOD_BREAKPOINTS,
+        {"action": "add", "specs": [{"location": "heap_inspect_point"}]},
+    )
+    hit = session.call(
+        protocol.METHOD_RUN,
+        {"action": "run", "profile": "minimal"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert hit["ok"] is True
+
+    # Default: empty buckets (fd_chain=['0x0'], count=0) omitted
+    bins_default = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "bins"})
+    assert bins_default["ok"] is True
+    assert bins_default["mode"] == "symbolic"
+    assert bins_default["bins"]["fastbins"] == {}
+    assert bins_default["bins"]["smallbins"] == {}
+    assert bins_default["bins"]["largebins"] == {}
+    assert len(bins_default["bins"]["tcache"]) == 1
+    assert len(bins_default["bins"]["unsortedbin"]) == 1
+
+    # Summary non_empty_bins counts must match real non-empty buckets (not 64/10/62/63!)
+    summary = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "summary"})
+    assert summary["ok"] is True
+    assert summary["non_empty_bins"]["tcache"] == 1
+    assert summary["non_empty_bins"]["fastbins"] == 0
+    assert summary["non_empty_bins"]["smallbins"] == 0
+    assert summary["non_empty_bins"]["largebins"] == 0
+    assert summary["non_empty_bins"]["unsortedbin"] == 1
+
+    # Explicit include_empty=True + limit=4 caps buckets and sets truncated=True
+    bins_limited = session.call(
+        protocol.METHOD_INSPECT_HEAP,
+        {"view": "bins", "bin_types": ["largebins"], "include_empty": True, "limit": 4},
+    )
+    assert bins_limited["ok"] is True
+    assert len(bins_limited["bins"]["largebins"]) == 4
+    assert bins_limited.get("truncated") is True
+

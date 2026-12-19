@@ -1,6 +1,6 @@
 # agentic-pwndbg
 
-Agent-first **GDB + pwndbg** MCP server (`v0.5.0`, 18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and isolated inferior PTY.
+Agent-first **GDB + pwndbg** MCP server (`v0.5.1`, 18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and isolated inferior PTY.
 
 > **Setting up for an AI agent?** Follow the step-by-step runbook in [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke-test scripts, and troubleshooting.
 

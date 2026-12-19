@@ -877,7 +877,13 @@ def inspect_heap(
         req_types = set(req_list)
         if pwndbg_ready:
             try:
-                res = _heap_bins(allocator, glibc_ver, bin_types=req_list)
+                res = _heap_bins(
+                    allocator,
+                    glibc_ver,
+                    bin_types=req_list,
+                    include_empty=include_empty,
+                    limit=limit,
+                )
                 res["mode"] = "symbolic"
                 res["has_tcache"] = has_tcache
                 if not has_tcache:
@@ -889,11 +895,20 @@ def inspect_heap(
                 pwndbg_err = _sanitize_symbolic_fallback_reason(exc)
         if arena_nosym is not None:
             bins_combined: dict[str, Any] = {}
+            truncated_bins = False
             if has_tcache and "tcache" in req_types:
-                bins_combined["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
+                tcache_rows = tcache_meta.get("bins", []) if tcache_meta else []
+                if limit and len(tcache_rows) > limit:
+                    tcache_rows = tcache_rows[:limit]
+                    truncated_bins = True
+                bins_combined["tcache"] = tcache_rows
             for k, v in (arena_nosym.get("bins") or {}).items():
                 if k in req_types:
-                    bins_combined[k] = v
+                    if isinstance(v, dict) and limit and len(v) > limit:
+                        bins_combined[k] = dict(list(v.items())[:limit])
+                        truncated_bins = True
+                    else:
+                        bins_combined[k] = v
             out_arena: dict[str, Any] = {
                 "supported": True,
                 "has_tcache": has_tcache,
@@ -904,6 +919,8 @@ def inspect_heap(
                 "bins": bins_combined,
                 "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             }
+            if truncated_bins:
+                out_arena["truncated"] = True
             if arena_method:
                 out_arena["main_arena_method"] = arena_method
             return out_arena
@@ -927,8 +944,13 @@ def inspect_heap(
 
         # Partial fallback for glibc >= 2.26: still return tcache bins without failing!
         partial_bins: dict[str, Any] = {}
+        partial_truncated = False
         if "tcache" in req_types:
-            partial_bins["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
+            tcache_rows = tcache_meta.get("bins", []) if tcache_meta else []
+            if limit and len(tcache_rows) > limit:
+                tcache_rows = tcache_rows[:limit]
+                partial_truncated = True
+            partial_bins["tcache"] = tcache_rows
         unavailable = [name for name in req_list if name != "tcache"]
         out_partial: dict[str, Any] = {
             "supported": True,
@@ -945,6 +967,8 @@ def inspect_heap(
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
         }
+        if partial_truncated:
+            out_partial["truncated"] = True
         if unavailable:
             out_partial["unavailable_bin_types"] = unavailable
         return out_partial
@@ -952,20 +976,44 @@ def inspect_heap(
     return {"supported": True, "error": f"Unknown heap view: {view!r}"}
 
 
-def _serialize_bins_collection(bins_obj: Any) -> dict[str, Any]:
+def _chain_has_entries(chain: list[Any]) -> bool:
+    for item in chain:
+        if isinstance(item, int):
+            if item != 0:
+                return True
+        elif isinstance(item, str):
+            if item.strip().lower() not in ("", "0", "0x0"):
+                return True
+        elif item is not None:
+            return True
+    return False
+
+
+def _serialize_bins_collection(
+    bins_obj: Any,
+    *,
+    include_empty: bool = False,
+    limit: int | None = None,
+) -> tuple[dict[str, Any], bool]:
     if bins_obj is None:
-        return {}
+        return {}, False
     result: dict[str, Any] = {}
     bins_map = getattr(bins_obj, "bins", None)
     if not isinstance(bins_map, dict):
-        return {}
+        return {}, False
+    truncated = False
     for size_or_key, b in bins_map.items():
         fd_chain = getattr(b, "fd_chain", None) or []
         bk_chain = getattr(b, "bk_chain", None) or []
         count = getattr(b, "count", None)
         is_corrupted = bool(getattr(b, "is_corrupted", False))
-        if not fd_chain and not count:
+        has_entries = _chain_has_entries(fd_chain) or _chain_has_entries(bk_chain)
+        is_empty = not is_corrupted and not count and not has_entries
+        if is_empty and not include_empty:
             continue
+        if limit is not None and len(result) >= limit:
+            truncated = True
+            break
         key_str = hex(size_or_key) if isinstance(size_or_key, int) else str(size_or_key)
         entry: dict[str, Any] = {
             "fd_chain": [hex(int(x)) if isinstance(x, int) else str(x) for x in fd_chain[:24]],
@@ -977,7 +1025,7 @@ def _serialize_bins_collection(bins_obj: Any) -> dict[str, Any]:
         if is_corrupted:
             entry["corrupted"] = True
         result[key_str] = entry
-    return result
+    return result, truncated
 
 
 def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
@@ -1001,7 +1049,7 @@ def _heap_summary(allocator: Any, glibc_ver: str | None) -> dict[str, Any]:
     ):
         try:
             col = getter()
-            serialized = _serialize_bins_collection(col)
+            serialized, _ = _serialize_bins_collection(col, include_empty=False)
             bin_counts[name] = len(serialized)
         except Exception:
             bin_counts[name] = 0
@@ -1021,6 +1069,9 @@ def _heap_bins(
     allocator: Any,
     glibc_ver: str | None,
     bin_types: list[str] | None = None,
+    *,
+    include_empty: bool = False,
+    limit: int | None = None,
 ) -> dict[str, Any]:
     from agentic_pwndbg.bridge import heap_nosym as nosym
 
@@ -1034,20 +1085,29 @@ def _heap_bins(
         "largebins": lambda: allocator.largebins(arena.address),
     }
     bins_out: dict[str, Any] = {}
+    any_truncated = False
     for name in ("tcache", "fastbins", "unsortedbin", "smallbins", "largebins"):
         if name not in requested:
             continue
         try:
             col = getters[name]()
-            bins_out[name] = _serialize_bins_collection(col)
+            serialized, was_trunc = _serialize_bins_collection(
+                col, include_empty=include_empty, limit=limit
+            )
+            bins_out[name] = serialized
+            if was_trunc:
+                any_truncated = True
         except Exception as exc:
             bins_out[name] = {"error": str(exc)}
-    return {
+    out: dict[str, Any] = {
         "supported": True,
         "initialized": True,
         "glibc_version": glibc_ver,
         "bins": bins_out,
     }
+    if any_truncated:
+        out["truncated"] = True
+    return out
 
 
 def _chunk_from_addr(allocator: Any, addr: int) -> dict[str, Any] | None:
