@@ -378,3 +378,88 @@ def test_v031_regressions_target_binary_vmmap_assert_output_vars_and_idle(
     assert warn_start["libc_override_applied"] is False
     assert any("NOT applied" in w for w in warn_start.get("warnings", []))
 
+
+def test_v033_heap_trace_caller_filter_starti_and_loader_internal(
+    manager: SessionManager,
+) -> None:
+    target = str(BIN_DIR / "target_ezheap")
+    started = manager.create_session(mode="launch", binary=target, gdbinit_mode="pwndbg_only")
+    assert started["ok"] is True
+    session = manager.get_session(started["session_id"])
+
+    session.call(
+        protocol.METHOD_BREAKPOINTS,
+        {"action": "add", "specs": [{"location": "inspect_point_2"}]},
+    )
+
+    # 1. Substring, regex, glob, and non-matching caller_filter on start_action="run"
+    for filt, expected_min in [
+        ("main", 5),
+        ("target_ezheap", 5),
+        (".*main.*", 5),
+        ("*main*", 5),
+        (".*", 5),
+    ]:
+        res = session.call(
+            protocol.METHOD_HEAP_TRACE,
+            {"max_events": 20, "start_action": "run", "caller_filter": filt},
+            timeout_ms=10000,
+            interrupt_on_timeout=True,
+        )
+        assert res["ok"] is True, f"caller_filter={filt!r} failed: {res}"
+        assert res["event_count"] >= expected_min, f"caller_filter={filt!r} got {res}"
+        assert res.get("caller_filter") == filt
+
+    miss = session.call(
+        protocol.METHOD_HEAP_TRACE,
+        {"max_events": 20, "start_action": "run", "caller_filter": "definitely_no_such_caller"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert miss["ok"] is True
+    assert miss["event_count"] == 0
+    assert miss.get("skipped_by_filter", 0) >= 5
+
+    # Glob non-match must NOT fall back to regex (e.g. "main*" must not match via regex "mai(n*)")
+    glob_miss = session.call(
+        protocol.METHOD_HEAP_TRACE,
+        {"max_events": 20, "start_action": "run", "caller_filter": "main*"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert glob_miss["ok"] is True
+    assert glob_miss["event_count"] == 0
+    assert glob_miss.get("skipped_by_filter", 0) >= 5
+
+    # 2. starti -> start_action="continue" (libc NOT loaded yet when debug_heap_trace starts!)
+    st = session.call(protocol.METHOD_RUN, {"action": "starti", "profile": "minimal"})
+    assert st["ok"] is True
+    from_starti = session.call(
+        protocol.METHOD_HEAP_TRACE,
+        {"max_events": 20, "start_action": "continue", "caller_filter": "main"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert from_starti["ok"] is True
+    assert from_starti["event_count"] >= 5
+
+    # 3. skip_loader=False must label loader internal calls cleanly without fake ptmalloc metadata
+    with_loader = session.call(
+        protocol.METHOD_HEAP_TRACE,
+        {"max_events": 12, "start_action": "run", "skip_loader": False},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert with_loader["ok"] is True
+    assert with_loader["event_count"] > 0
+    loader_events = [e for e in with_loader["events"] if e.get("loader_internal")]
+    for ev in loader_events:
+        if "args_note" in ev:
+            assert "chunk_size" not in ev
+            assert "tcache_idx" not in ev
+        if "elem_size" in ev:
+            assert int(ev["elem_size"], 16) < (1 << 36)
+        if "size" in ev:
+            assert int(ev["size"], 16) < (1 << 36)
+
+

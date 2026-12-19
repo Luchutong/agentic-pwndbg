@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import re
 import shlex
@@ -860,7 +861,6 @@ class BridgeDispatcher:
         start_action = str(params.get("start_action") or "continue")
         skip_loader = bool(params.get("skip_loader", True))
         caller_filter = params.get("caller_filter")
-        caller_filter_lower = str(caller_filter).lower() if caller_filter else None
         ops_req = params.get("ops") or ["malloc", "calloc", "realloc", "free"]
         ops = [str(o) for o in ops_req if str(o) in ("malloc", "calloc", "realloc", "free")]
         if not ops:
@@ -869,11 +869,13 @@ class BridgeDispatcher:
         events: list[dict[str, Any]] = []
         created_bps: list[gdb.Breakpoint] = []
         finish_bps: list[gdb.FinishBreakpoint] = []
+        skipped_loader = 0
+        skipped_by_filter = 0
         ptrsize = int(fb.get_arch_info()["ptrsize"])
         endian = str(fb.get_arch_info()["endian"])
 
         def _is_loader_obj(objfile: str) -> bool:
-            bname = objfile.rsplit("/", 1)[-1]
+            bname = objfile.rsplit("/", 1)[-1].lower()
             return bname.startswith(("ld-linux", "ld-"))
 
         def _objfile_for_pc(pc_val: int | None, mappings: list[dict[str, Any]]) -> str:
@@ -883,6 +885,57 @@ class BridgeDispatcher:
                 if m["start"] <= pc_val < m["end"]:
                     return str(m.get("objfile") or "")
             return ""
+
+        def _addr_in_mappings(val: int, mappings: list[dict[str, Any]]) -> bool:
+            for m in mappings:
+                if m["start"] <= val < m["end"]:
+                    return True
+            return False
+
+        def _is_plausible_alloc_size(val: int | None, mappings: list[dict[str, Any]]) -> bool:
+            if val is None or val < 0 or val >= (1 << 36):
+                return False
+            if val >= 0x10000 and _addr_in_mappings(val, mappings):
+                return False
+            return True
+
+        def _build_caller_matcher(pattern: Any) -> Any:
+            if pattern is None:
+                return None
+            pat = str(pattern).strip()
+            if not pat:
+                return None
+            pat_low = pat.lower()
+            has_glob = ("*" in pat or "?" in pat) and not any(
+                tok in pat for tok in (".*", ".+", "^", "$", "(", ")", "[", "]", "|", "\\")
+            )
+            regex_obj = None
+            if not has_glob:
+                try:
+                    regex_obj = re.compile(pat, re.IGNORECASE)
+                except re.error:
+                    regex_obj = None
+
+            def _match(caller_str: str | None, caller_obj: str) -> bool:
+                cands = [caller_str or ""]
+                if caller_obj:
+                    cands.append(caller_obj)
+                    bname = caller_obj.rsplit("/", 1)[-1]
+                    if bname and bname != caller_obj:
+                        cands.append(bname)
+                for cand in cands:
+                    cand_low = cand.lower()
+                    if pat_low in cand_low:
+                        return True
+                    if has_glob and fnmatch.fnmatchcase(cand_low, pat_low):
+                        return True
+                    if regex_obj is not None and regex_obj.search(cand) is not None:
+                        return True
+                return False
+
+            return _match
+
+        caller_matcher = _build_caller_matcher(caller_filter)
 
         def _read_arg(idx: int) -> int | None:
             regs = fb.get_registers()
@@ -959,14 +1012,15 @@ class BridgeDispatcher:
             return None
 
         class _AllocFinishBp(gdb.FinishBreakpoint):
-            def __init__(self, record: dict[str, Any]) -> None:
+            def __init__(self, record: dict[str, Any], *, read_ptmalloc_meta: bool = True) -> None:
                 super().__init__(gdb.selected_frame(), internal=True)
                 self.record = record
+                self.read_ptmalloc_meta = read_ptmalloc_meta
 
             def stop(self) -> bool:
                 ret = _read_ret()
                 self.record["ptr"] = hex(ret) if ret is not None else None
-                if ret and ret > 0x1000:
+                if self.read_ptmalloc_meta and ret and ret > 0x1000:
                     try:
                         hdr = fb.read_memory(ret - ptrsize, ptrsize)
                         csize = int.from_bytes(hdr, endian) & ~7
@@ -1000,6 +1054,7 @@ class BridgeDispatcher:
                 self.op_name = op_name
 
             def stop(self) -> bool:
+                nonlocal skipped_loader, skipped_by_filter
                 if len(events) >= max_events:
                     return True
                 # Skip PLT trampoline stubs so each malloc/free call is recorded once at the real implementation
@@ -1013,58 +1068,97 @@ class BridgeDispatcher:
                     cur_pc = None
 
                 mappings = fb.get_vmmap()
-                if skip_loader:
-                    cur_obj = _objfile_for_pc(cur_pc, mappings)
-                    if cur_obj and _is_loader_obj(cur_obj):
-                        return False
+                cur_obj = _objfile_for_pc(cur_pc, mappings)
+                cur_is_loader = bool(cur_obj and _is_loader_obj(cur_obj))
+                if skip_loader and cur_is_loader:
+                    skipped_loader += 1
+                    return False
 
                 caller_str, caller_obj = _caller_info(mappings)
-                if skip_loader and caller_obj and _is_loader_obj(caller_obj):
+                caller_is_loader = bool(caller_obj and _is_loader_obj(caller_obj))
+                if skip_loader and caller_is_loader:
+                    skipped_loader += 1
                     return False
-                if caller_filter_lower and caller_filter_lower not in (caller_str or "").lower():
+                if caller_matcher is not None and not caller_matcher(caller_str, caller_obj):
+                    skipped_by_filter += 1
                     return False
 
+                is_loader_event = cur_is_loader or caller_is_loader
                 rec: dict[str, Any] = {
                     "seq": len(events) + 1,
                     "op": self.op_name,
                     "caller": caller_str,
                 }
+                if is_loader_event:
+                    rec["loader_internal"] = True
+                    if cur_is_loader and (
+                        cur_name.startswith("__minimal_") or "rtld" in cur_name.lower()
+                    ):
+                        rec["allocator"] = "rtld_minimal"
+
                 if self.op_name == "malloc":
                     sz = _read_arg(0)
-                    rec["size"] = hex(sz) if sz is not None else None
+                    if cur_is_loader:
+                        if _is_plausible_alloc_size(sz, mappings):
+                            rec["size"] = hex(sz)
+                        else:
+                            rec["args_note"] = "rtld internal allocator (size omitted: non-standard ABI/prologue)"
+                    else:
+                        rec["size"] = hex(sz) if sz is not None else None
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec))
+                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
                     except Exception:
                         pass
                 elif self.op_name == "calloc":
-                    nmemb = _read_arg(0) or 0
-                    elem_sz = _read_arg(1) or 0
-                    rec["nmemb"] = nmemb
-                    rec["elem_size"] = hex(elem_sz)
-                    # Guard against overflowed/garbage register values
-                    if nmemb < (1 << 40) and elem_sz < (1 << 40):
-                        rec["size"] = hex(nmemb * elem_sz)
+                    nmemb = _read_arg(0)
+                    elem_sz = _read_arg(1)
+                    if cur_is_loader:
+                        if (
+                            _is_plausible_alloc_size(nmemb, mappings)
+                            and _is_plausible_alloc_size(elem_sz, mappings)
+                            and nmemb is not None
+                            and elem_sz is not None
+                            and nmemb * elem_sz < (1 << 36)
+                        ):
+                            rec["nmemb"] = nmemb
+                            rec["elem_size"] = hex(elem_sz)
+                            rec["size"] = hex(nmemb * elem_sz)
+                        else:
+                            rec["args_note"] = "rtld internal allocator (args omitted: non-standard ABI/prologue)"
+                    else:
+                        nm = nmemb or 0
+                        es = elem_sz or 0
+                        rec["nmemb"] = nm
+                        rec["elem_size"] = hex(es)
+                        if nm < (1 << 40) and es < (1 << 40):
+                            rec["size"] = hex(nm * es)
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec))
+                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
                     except Exception:
                         pass
                 elif self.op_name == "realloc":
                     old_ptr = _read_arg(0)
                     sz = _read_arg(1)
                     rec["old_ptr"] = hex(old_ptr) if old_ptr is not None else None
-                    rec["size"] = hex(sz) if sz is not None else None
+                    if cur_is_loader:
+                        if _is_plausible_alloc_size(sz, mappings):
+                            rec["size"] = hex(sz)
+                        else:
+                            rec["args_note"] = "rtld internal allocator (size omitted: non-standard ABI/prologue)"
+                    else:
+                        rec["size"] = hex(sz) if sz is not None else None
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec))
+                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
                     except Exception:
                         pass
                 elif self.op_name == "free":
                     ptr = _read_arg(0)
                     rec["ptr"] = hex(ptr) if ptr is not None else None
                     tidx = None
-                    if ptr and ptr > 0x1000:
+                    if not cur_is_loader and ptr and ptr > 0x1000:
                         try:
                             hdr = fb.read_memory(ptr - ptrsize, ptrsize)
                             csize = int.from_bytes(hdr, endian) & ~7
@@ -1094,25 +1188,45 @@ class BridgeDispatcher:
                 if len(events) >= max_events
                 else self.state.last_stop_event.get("stop_reason", "stopped")
             )
-            return {
+            res: dict[str, Any] = {
                 "event_count": len(events),
                 "max_events": max_events,
                 "stopped_reason": reason,
                 "alive": fb.is_process_alive(),
                 "inferior_pid": fb.get_inferior_pid(),
+                "skip_loader": skip_loader,
                 "events": events,
             }
+            if skipped_loader > 0:
+                res["skipped_loader"] = skipped_loader
+            if caller_filter:
+                res["caller_filter"] = str(caller_filter)
+                res["skipped_by_filter"] = skipped_by_filter
+            return res
 
         try:
             live = fb.is_process_alive()
+            mappings_now = fb.get_vmmap() if (live and start_action != "run") else []
             for op in ops:
                 spec = op
                 if live and start_action != "run":
-                    # Break on exact function entry instruction so ABI argument registers are untouched by prologue
+                    # Pin exact `*addr` for verified allocator entry points (preserving ABI regs on local,
+                    # remote, and custom-allocator targets), but fall back to symbolic `op` when `&op`
+                    # resolves to a PLT stub or dynamic loader (`ld.so`) before libc loads.
                     try:
                         addr = _gdb_eval_int(f"&{op}")
                         if addr > 0x1000:
-                            spec = f"*{hex(addr)}"
+                            obj = _objfile_for_pc(addr, mappings_now)
+                            sym_info = ""
+                            try:
+                                sym_info = fb.strip_ansi(gdb.execute(f"info symbol {hex(addr)}", to_string=True))
+                            except Exception:
+                                pass
+                            sym_low = sym_info.lower()
+                            is_plt = "@plt" in sym_low or "section .plt" in sym_low
+                            is_ld = _is_loader_obj(obj) or "ld-linux" in sym_low
+                            if not is_plt and not is_ld and "no symbol matches" not in sym_low:
+                                spec = f"*{hex(addr)}"
                     except Exception:
                         spec = op
                 created_bps.append(_HeapOpBp(spec, op))

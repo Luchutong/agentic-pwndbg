@@ -396,7 +396,10 @@ def create_mcp_server(
         name="debug_heap_trace",
         description=(
             "Record a malloc/calloc/realloc/free timeline inside GDB in a single call (works even on stripped libc). "
-            "Skips dynamic loader (`ld.so`) startup allocations by default (`skip_loader=True`) and supports `caller_filter`. "
+            "Skips dynamic loader (`ld.so`) startup allocations by default (`skip_loader=True`); when `skip_loader=False`, "
+            "loader internal calls are tagged `loader_internal=True` with bogus rtld args/chunk_size omitted. "
+            "`caller_filter` matches caller string (e.g. `main`, `heaptest+0x117f`, `.*main.*`, `*main*`) or module path "
+            "(case-insensitive substring, glob, or regex); use `ops` to filter by malloc/calloc/realloc/free. "
             "Returns ordered events with op, size, returned ptr, chunk_size, caller, tcache_idx, and tcache_count_after."
         ),
     )
