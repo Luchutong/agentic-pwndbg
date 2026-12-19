@@ -79,6 +79,12 @@ def parse_glibc_minor(glibc_version: str | None) -> tuple[int, int] | None:
     return int(match[1]), int(match[2])
 
 
+def has_tcache_support(glibc_version: str | None) -> bool:
+    """Return whether the glibc release can have a tcache."""
+    version = parse_glibc_minor(glibc_version)
+    return version is None or version >= (2, 26)
+
+
 def safe_link_decode(entry_addr: int, raw_next: int) -> int:
     """Decode a free-list pointer stored at entry_addr."""
     return raw_next ^ (entry_addr >> 12)
@@ -226,6 +232,9 @@ def inspect_tcache(
 ) -> dict[str, Any]:
     """Read tcache bins and report inconsistencies in the captured metadata."""
     result: dict[str, Any] = {"found": False, "bins": [], "anomalies": [], "entry_map": {}}
+    if not has_tcache_support(glibc_version):
+        return {**result, "supported": False, "has_tcache": False}
+
     layout = detect_tcache_struct(
         read_memory,
         heap_start,
@@ -570,6 +579,120 @@ def _walk_bin_chain(
     return chain
 
 
+def _arena_offsets(state_offset: int, ptrsize: int) -> tuple[int, int, int]:
+    fastbins_offset = (state_offset + ptrsize - 1) // ptrsize * ptrsize
+    top_offset = fastbins_offset + 10 * ptrsize
+    return fastbins_offset, top_offset, top_offset + 2 * ptrsize
+
+
+def locate_main_arena_nosym(
+    read_memory: _ReadMemory,
+    heap_start: int,
+    heap_end: int,
+    *,
+    rw_segments: list[tuple[int, int]],
+    glibc_version: str | None = None,
+    malloc_hook_addr: int | None = None,
+    top_chunk_addr: int | None = None,
+    ptrsize: int = 8,
+    endian: str = "little",
+) -> dict[str, Any] | None:
+    """Locate main_arena using a malloc hook or a known top chunk address.
+
+    With an unknown glibc version, prefer the newer layout when both validate
+    for the same anchor or pointer slot.
+    """
+    if ptrsize not in (4, 8) or endian not in ("little", "big") or heap_start >= heap_end:
+        return None
+    version = parse_glibc_minor(glibc_version)
+    alignment = 2 * ptrsize
+    # have_fastchunks follows the two ints in glibc 2.27 and later.
+    state_offsets = (12, 8) if version is None else (12 if version >= (2, 27) else 8,)
+    layouts = [_arena_offsets(state_offset, ptrsize)[1:] for state_offset in state_offsets]
+
+    def _validate_arena(
+        candidate_arena: int, top_offset: int, bins_offset: int
+    ) -> dict[str, Any] | None:
+        if candidate_arena < 0 or candidate_arena % ptrsize:
+            return None
+        state = _read_header(read_memory, candidate_arena + top_offset, ptrsize, endian)
+        if state is None:
+            return None
+        top_addr, last_remainder = state
+        if not heap_start <= top_addr < heap_end:
+            return None
+        if top_chunk_addr is not None and top_addr != top_chunk_addr:
+            return None
+        if last_remainder and not heap_start <= last_remainder < heap_end:
+            return None
+        top_header = _read_header(read_memory, top_addr, ptrsize, endian)
+        if top_header is None:
+            return None
+        real_size = top_header[1] & ~_CHUNK_FLAGS
+        if real_size < alignment or top_addr + real_size > heap_end + 0x1000:
+            return None
+
+        valid_bins = empty_bins = 0
+        for idx in (1, 2, 3, 4, 10, 20, 40, 64):
+            fd_addr = candidate_arena + bins_offset + (idx - 1) * alignment
+            heads = _read_header(read_memory, fd_addr, ptrsize, endian)
+            if heads is None:
+                continue
+            fd, bk = heads
+            sentinel = fd_addr - alignment
+            if fd == sentinel and bk == sentinel:
+                empty_bins += 1
+                valid_bins += 1
+            elif heap_start <= fd < heap_end and heap_start <= bk < heap_end:
+                valid_bins += 1
+        if valid_bins < 6 or (empty_bins < 3 and valid_bins < 8):
+            return None
+        return {
+            "main_arena": hex(candidate_arena),
+            "main_arena_int": candidate_arena,
+            "top_chunk": {"addr": hex(top_addr), "size": hex(real_size)},
+        }
+
+    if malloc_hook_addr is not None:
+        hook_offsets = (0x10, 0x20, 0x08, 0x18, 0x28, 0x30, 0x40, *range(-0x40, 0, 8))
+        for hook_offset in hook_offsets:
+            candidate = malloc_hook_addr + hook_offset
+            for top_offset, bins_offset in layouts:
+                if arena := _validate_arena(candidate, top_offset, bins_offset):
+                    return {**arena, "method": "malloc_hook_anchor"}
+
+    if (
+        top_chunk_addr is None
+        or not heap_start <= top_chunk_addr < heap_end
+        or not 0 <= top_chunk_addr < 1 << (8 * ptrsize)
+    ):
+        return None
+    needle = top_chunk_addr.to_bytes(ptrsize, endian)
+    block_size = 0x10000
+    for start, end in rw_segments:
+        if not 0 < end - start <= 4 * 1024 * 1024:
+            continue
+        tail = b""
+        for addr in range(start, end, block_size):
+            block = _read(read_memory, addr, min(block_size, end - addr))
+            if block is None:
+                tail = b""
+                continue
+            data = tail + block
+            base = addr - len(tail)
+            index = data.find(needle)
+            while index != -1:
+                slot = base + index
+                if slot % ptrsize == 0:
+                    for top_offset, bins_offset in layouts:
+                        if arena := _validate_arena(slot - top_offset, top_offset, bins_offset):
+                            return {**arena, "method": "top_chunk_scan"}
+                index = data.find(needle, index + 1)
+            # Preserve pointers that straddle a read boundary.
+            tail = data[-(ptrsize - 1) :]
+    return None
+
+
 def inspect_arena_bins(
     read_memory: _ReadMemory,
     main_arena_addr: int,
@@ -585,9 +708,10 @@ def inspect_arena_bins(
     alignment = 2 * ptrsize
     # have_fastchunks follows the two ints in glibc 2.27 and later.
     state_offset = 12 if version is None or version >= (2, 27) else 8
-    fastbins_addr = main_arena_addr + (state_offset + ptrsize - 1) // ptrsize * ptrsize
-    top_addr_slot = fastbins_addr + 10 * ptrsize
-    bins_addr = top_addr_slot + alignment
+    fastbins_offset, top_offset, bins_offset = _arena_offsets(state_offset, ptrsize)
+    fastbins_addr = main_arena_addr + fastbins_offset
+    top_addr_slot = main_arena_addr + top_offset
+    bins_addr = main_arena_addr + bins_offset
     bins: dict[str, dict[str, Any]] = {name: {} for name in ARENA_BIN_TYPES}
     requested = set(normalize_bin_types(bin_types, allowed=ARENA_BIN_TYPES))
 

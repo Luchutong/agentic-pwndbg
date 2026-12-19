@@ -1,6 +1,6 @@
 # agentic-pwndbg
 
-Agent-first **GDB + pwndbg** MCP server (`v0.4.3`, 18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and isolated inferior PTY.
+Agent-first **GDB + pwndbg** MCP server (`v0.5.0`, 18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and isolated inferior PTY.
 
 > **Setting up for an AI agent?** Follow the step-by-step runbook in [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke-test scripts, and troubleshooting.
 
@@ -146,21 +146,21 @@ claude mcp add --transport http agentic-pwndbg http://127.0.0.1:8765/mcp
 
 | Category | Tool | Highlights |
 | :--- | :--- | :--- |
-| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; defaults `follow_fork_mode="parent"` (overriding pwndbg's `"child"` default so `fork`/`vfork`/`system()` keeps tracking parent & PTY output); supports `libc_path`/`library_path` with auto loader matching, real target `checksec`, auto symbol loading & GLIBC ABI check; `prebuild_gadget_index=true` warms the gadget cache for loaded libc/pie/ld in a background thread |
-| | `debug_restart` | Cleanly restart exited/exec'd inferiors, or auto-recover a desynchronized GDB process under the same `session_id` |
-| | `debug_io` | Binary-safe PTY I/O (`stdout_b64`/`stdout_hex`/`stdout_text_preview`) with unified `data` aliases, `expect_*`, `auto_continue=True`, and paused-state diagnostics |
+| **Session & I/O** | `debug_start` | Launch, attach, core dump, remote (`gdbserver`/QEMU), or `rr_replay`; defaults `follow_fork_mode="parent"`; supports `libc_path`/`library_path` with auto loader + `.debug` GNU Build-ID symbol pairing, `libc_build_id`/`ld_build_id`, `main_arena_addr` persistence, `auto_run=True` (zero-SIGINT stop at first stdin read), and `prebuild_gadget_index=true` |
+| | `debug_restart` | Cleanly restart exited/exec'd inferiors (supports `start_action="until_stdin"`), preserving `libc`/`ld`/`symbol_files`/`.debug`/`env`/`main_arena_addr`, or auto-recover a desynchronized GDB process under the same `session_id` |
+| | `debug_io` | Binary-safe PTY I/O (`stdout_b64`/`stdout_hex`/`stdout_text_preview`) with `auto_continue="auto"` default (auto-continues on `waiting_stdin`, returns `error.code="needs_continue"` on user breakpoints), `expect_*` (`text`/`regex`/`b64`), and structured `paused_reason`/`needs_continue` |
 | | `debug_stop` | Graceful shutdown + process/PTY/socket cleanup |
-| **Execution & Batching** | `debug_run` | `run`, `restart`, `start`, `starti`, `continue`, `step_*`, `finish`, `nextcall`/`nextret`/`nextsyscall`; event-driven `until_output`, `until_output_regex`, `until_idle_ms`, `include` field filter, and ultra-compact `waiting="stdin"` snapshots |
-| | `debug_scenario` | Server-side batch execution with `extract` variables (regex / byte `slice`), `data_expr` (`p64`/`u64`/vars), and `assert_expr`/`assert_mem`/`assert_output` |
+| **Execution & Batching** | `debug_run` | `run`, `restart`, `start`, `starti`, `continue`, `continue_until_stdin` (zero-SIGINT `read(0)` syscall entry stop), `step_*`, `finish`, `nextcall`/`nextret`/`nextsyscall`; event-driven `until_stdin`, `until_output`, `until_output_regex`, `until_idle_ms`, and structured `paused_reason`/`needs_continue` |
+| | `debug_scenario` | Server-side batch execution with `send`/`expect`/`expect_and_send` (`auto_continue="auto"`, strict pattern validation, no false-positive empty matches), `extract` variables, `data_expr`, and `assert_expr`/`assert_mem`/`assert_output` |
 | | `debug_breakpoints` | Batch `add` / `remove` / `toggle` / `list` breakpoints, watchpoints, catchpoints; supports `pie+0x..` relative addrs |
 | | `debug_trace` | Collect up to N breakpoint hits + evaluated expressions in 1 tool call inside GDB |
 | | `debug_heap_trace` | Record `malloc`/`calloc`/`realloc`/`free` timelines (size, ptr, caller, `tcache_idx`, `tcache_count_after`) in 1 call, even on stripped libc |
 | | `debug_checkpoint` | Fast `save` / `restore` / `list` / `delete` GDB checkpoints |
 | **pwndbg & Heap** | `inspect_context` | Delta or full registers + `pwndbg.chain`, disasm with branch hints, source window, backtrace, optional stack telescope, and `include` filter |
-| | `inspect_memory` | `telescope` (recursive pointer chains), `hexdump`, `disasm`, or filtered memory `search` |
-| | `inspect_layout` | Filtered `vmmap`, `bases` (distinguishes `target_pie`/`pie` vs `loader` + `libc`/`heap`/`stack`), batch `addr_info`, `got_plt`, or `libc` |
-| | `inspect_heap` | GLibc heap inspector with automatic symbol-free fallback (`heuristic_nosym`): `summary`, `tcache` (count=0 residual & corruption alerts), `bins` (`bin_types`: `tcache`, `fastbins`/`fastbin`/`fast`, `unsortedbin`/`unsorted`, `smallbins`/`smallbin`/`small`, `largebins`/`largebin`/`large`, `all`), `chunks`, `chunk_at`, `diff` (snapshot comparison), and `pointers` (alias & dangling pointer table scan) |
-| | `list_available_libcs` | Discover local `libc.so.6` + loader pairs (`~/how2heap`, `~/glibc-all-in-one`, system dirs) |
+| | `inspect_memory` | `telescope` (recursive pointer chains), `hexdump`, `raw` (lossless `bytes_hex`/`bytes_b64`/`words_hex` without NUL truncation), `disasm`, or filtered memory `search` |
+| | `inspect_layout` | Filtered `vmmap`, `bases` (distinguishes `target_pie`/`pie` vs `loader` + `libc`/`heap`/`stack`), batch `addr_info`, `got_plt`, or `libc` (with GNU `build_id` & module-scoped ELF symbols) |
+| | `inspect_heap` | GLibc heap inspector with symbol-free `main_arena` heuristic discovery (works on stripped glibc 2.23–2.39+; reports `has_tcache=false` on glibc < 2.26): `summary`, `tcache`, `bins` (`bin_types` aliases supported), `chunks`, `chunk_at`, `diff`, and `pointers` |
+| | `list_available_libcs` | Discover local `libc.so.6` + loader + `.debug` symbol pairs & GNU `build_id` (`~/how2heap`, `~/glibc-all-in-one`, system dirs) |
 | **Gadget Search** | `find_gadgets` | Structured ROP gadget search over the session's loaded `libc`/`pie`/`ld` (or a static `path`): semantic presets (`pop_rdi`/`pop_rsi`/`pop_rdx`/`pop_rax`/`pop_rcx`/`pop_rbp`/`leave_ret`/`syscall`/`pivot`/`write_mem`/`ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory reads/writes, `must_not_clobber`, `stack_delta`, `require_endbr64`, `allow_syscall`), module-relative offsets, live byte verification, and a disk cache |
 | **Evaluation** | `eval_batch` | Batch evaluate C/GDB expressions or compact helpers (`u64`, `u32`, `i64`, `ptr_at`, `cstr`, `bytes_at`) with auto-inferred untyped pointer arrays |
 | **Escape Hatch** | `exec_raw` | Run any GDB/pwndbg command or short GDB Python snippet with ANSI stripping and spill-to-disk budget |

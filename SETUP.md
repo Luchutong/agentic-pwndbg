@@ -59,7 +59,7 @@ Expected `--check-env` output (exit code `0`):
 
 ```json
 {
-  "version": "0.4.3",
+  "version": "0.5.0",
   "python": "3.12.3",
   "gdb_path": "/usr/bin/gdb",
   "gdb_version": "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1",

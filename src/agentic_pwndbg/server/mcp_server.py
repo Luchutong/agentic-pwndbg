@@ -23,11 +23,11 @@ from agentic_pwndbg.server.manager import SessionManager
 _SERVER_INSTRUCTIONS = """\
 agentic-pwndbg provides a persistent, structured GDB + pwndbg debugging session.
 Prefer high-density workflows to minimize turns and token usage:
-1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching, accurate target `checksec`, symbol loading, and GLIBC compatibility checks. `follow_fork_mode` defaults to `"parent"` (overriding pwndbg's `"child"` default) so `fork`/`vfork`/`system()` keeps tracking the parent and capturing PTY output; pass `follow_fork_mode="child"` to follow forked children.
-2. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; `stdout_text_preview` is escaped for quick visual reading.
-3. Avoid waiting for full timeouts: use `debug_run(..., until_output="choice: ")` or `until_idle_ms=150`, or `debug_io(..., data="...", auto_continue=True)`.
-4. Use `debug_scenario` to chain multi-step workflows with variable `extract`, `data_expr` (`p64`/`u64`/vars), and `assert_*` in 1 call.
-5. `inspect_heap` works even on stripped libc via heuristic symbol-free fallback: use `view="tcache"` (highlights count=0 residual entries & corruption), `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"` (alias/dangling pointer table scan), or `debug_heap_trace` for malloc/free timelines.
+1. Start once with `debug_start`: supports custom `libc_path` / `library_path` + auto loader matching + automatic `.debug` symbol pairing by GNU Build-ID, accurate target `checksec`, `main_arena_addr` persistence, and `auto_run=True` (jumps directly to the first stdin read without SIGINT). `follow_fork_mode` defaults to `"parent"`.
+2. Always parse raw binary output from lossless `stdout_b64` / `stdout_hex`; use `inspect_memory(mode="raw")` for lossless hex/word reads without NUL truncation.
+3. Avoid waiting for full timeouts or SIGINT churn: use `debug_run(action="continue_until_stdin")` (zero-SIGINT syscall entry stop at `read(0)`), `until_output="..."`, or `until_idle_ms=150`. `debug_io` defaults `auto_continue="auto"` (auto-continues when `paused_reason="waiting_stdin"`, refuses to silently pass user breakpoints with `error.code="needs_continue"`).
+4. Use `debug_scenario` to chain multi-step workflows (`send`/`expect`/`expect_and_send` with `auto_continue="auto"`, variable `extract`, `data_expr`, and `assert_*`) in 1 call.
+5. `inspect_heap` works on stripped libc across glibc 2.23–2.39+ via automatic `.debug` Build-ID matching and heuristic `main_arena` discovery (`has_tcache=false` on glibc < 2.26): use `view="tcache"`, `view="bins"`, `view="chunks"`, `view="chunk_at"`, `view="diff"`, `view="pointers"`, or `debug_heap_trace` for malloc/free timelines.
 6. `eval_batch` supports compact helpers: `u64(addr)`, `u32(addr)`, `i64(addr)`, `ptr_at('sym', idx)`, `cstr(addr)`, `bytes_at(addr, n)`, and auto-infers untyped global pointer arrays like `notebook[0]`.
 7. `find_gadgets` performs structured ROP gadget search over the session's loaded libc/pie/ld (or a static `path`; x86_64/x86/aarch64), with semantic presets (`pop_rdi`, `pop_rsi`, `pop_rdx`, `pop_rax`, `pop_rcx`, `pop_rbp`, `leave_ret`, `syscall`, `pivot`, `write_mem`, `ret2csu`), `asm`/`regex` templates, constraint filtering (`avoid_bytes`, memory access, clobbers, `stack_delta`, opt-in bounded `semantic` expression), module-relative offsets and live byte verification. Prefer it over manually grepping opcode bytes with `inspect_memory(mode='search')` or shelling out to ROPgadget. Pass `debug_start(..., prebuild_gadget_index=true)` to warm the gadget cache in the background.
 """
@@ -114,12 +114,12 @@ def create_mcp_server(
         name="debug_start",
         description=(
             "Start a persistent GDB + pwndbg debug session (launch, attach, core, remote, or rr_replay). "
-            "Supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader when omitted), "
-            "returns real target ELF `checksec`, loads symbols, and checks GLIBC ABI compatibility. "
-            "`follow_fork_mode` defaults to `'parent'` (overriding pwndbg's `'child'` default so `fork`/`vfork`/`system()` "
-            "stays attached to the parent and captures output); pass `'child'` to follow forked children. "
-            "Set `prebuild_gadget_index=true` to build/cache the `find_gadgets` index for loaded libc/pie/ld in a "
-            "background thread right after startup (default false; returns `gadget_index_prebuild` status)."
+            "Supports `libc_path` / `library_path` + optional `ld_path` (auto-matches a compatible local loader and "
+            "matching `.debug` symbol file by GNU Build-ID), returns real target ELF `checksec`, `libc_build_id`/`ld_build_id`, "
+            "and GLIBC ABI compatibility. `follow_fork_mode` defaults to `'parent'` (overriding pwndbg's `'child'` default). "
+            "Set `auto_run=True` (or `'until_stdin'`/`'run'`/`'start'`/`'starti'`) to start immediately and stop at the first "
+            "stdin read without SIGINT. Pass `main_arena_addr` (e.g. `'libc+0x3c4b20'`) to persist across `inspect_heap` calls "
+            "and restarts. Set `prebuild_gadget_index=true` to warm the `find_gadgets` cache in a background thread."
         ),
     )
     async def debug_start(
@@ -141,6 +141,22 @@ def create_mcp_server(
         follow_fork_mode: Literal["parent", "child"] | None = "parent",
         detach_on_fork: bool | None = None,
         ignore_signals: list[str] | None = None,
+        main_arena_addr: Annotated[
+            str | None,
+            Field(
+                description="Optional `main_arena` address or relative expression (e.g. 'libc+0x3c4b20') persisted across inspect_heap calls and restarts."
+            ),
+        ] = None,
+        auto_run: Annotated[
+            bool | Literal["until_stdin", "run", "start", "starti"],
+            Field(
+                description="If true or 'until_stdin', immediately runs the launched target until its first read(0) stdin prompt (zero-SIGINT) and returns live inferior_pid + initial stdout_*."
+            ),
+        ] = False,
+        auto_run_timeout_ms: Annotated[
+            int,
+            Field(description="Timeout in milliseconds for `auto_run` (default 10000)."),
+        ] = 10000,
         prebuild_gadget_index: bool = False,
     ) -> dict[str, Any]:
         res = await _run_tool(
@@ -165,6 +181,9 @@ def create_mcp_server(
                 follow_fork_mode=follow_fork_mode,
                 detach_on_fork=detach_on_fork,
                 ignore_signals=ignore_signals,
+                main_arena_addr=main_arena_addr,
+                auto_run=auto_run,
+                auto_run_timeout_ms=auto_run_timeout_ms,
             ),
         )
         if prebuild_gadget_index and isinstance(res, dict) and res.get("ok") and res.get("session_id"):
@@ -177,13 +196,15 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_restart",
         description=(
-            "Cleanly restart the target process inside an existing session (even after exit or execve). "
-            "If the underlying GDB process desynchronized or crashed, automatically recycles GDB under the same `session_id`."
+            "Cleanly restart the target process inside an existing session (even after exit or execve), preserving "
+            "`libc_path`/`ld_path`/`symbol_files`/auto-matched `.debug` symbols/`env`/`main_arena_addr`. "
+            "Supports `start_action='until_stdin'` to stop at the first stdin read without SIGINT. "
+            "If GDB desynchronized or crashed, automatically recycles GDB under the same `session_id`."
         ),
     )
     async def debug_restart(
         session_id: str,
-        start_action: Literal["run", "start", "starti", "none"] = "run",
+        start_action: Literal["run", "start", "starti", "until_stdin", "none"] = "run",
         clear_breakpoints: bool = False,
         profile: Literal["minimal", "standard", "pwn", "source"] = "standard",
         timeout_ms: int = 10000,
@@ -204,27 +225,59 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_io",
         description=(
-            "Binary-safe PTY I/O for the target process. Pass `data` (aliases: `write_data`, `send_data`) with "
-            "`encoding` (`utf-8`/`hex`/`base64`). Supports `expect_text`/`expect_regex`/`expect_b64` and `auto_continue=True` "
-            "(writes input then continues until expect/idle/breakpoint). Always returns lossless `stdout_b64`, `stdout_hex`, and `stdout_text_preview`."
+            "Binary-safe PTY I/O for the target process. Always returns lossless `stdout_b64`, `stdout_hex`, "
+            "`stdout_text_preview`, plus structured `inferior_state`, `paused_reason`, and `needs_continue`.\n\n"
+            "AUTO-CONTINUE\n"
+            "`auto_continue` defaults to `'auto'`: when the inferior is paused at `paused_reason='waiting_stdin'` "
+            "and `data` or `expect_*` is provided, it automatically continues so I/O proceeds in 1 call. "
+            "When paused at a user `breakpoint` or crash `signal`, `'auto'` refuses to silently continue and returns "
+            "`error.code='needs_continue'` (pass `auto_continue=true` to force continuation, or `false` for pure PTY access)."
         ),
     )
     async def debug_io(
-        session_id: str,
-        data: str | None = None,
-        write_data: str | None = None,
-        send_data: str | None = None,
-        encoding: Literal["utf-8", "hex", "base64"] = "utf-8",
-        append_newline: bool = False,
-        expect_text: str | None = None,
-        expect_regex: str | None = None,
-        expect_b64: str | None = None,
-        expect_timeout_ms: int = 3000,
-        read_timeout_ms: int = 100,
-        max_bytes: int = 8192,
-        auto_continue: bool = False,
-        until_idle_ms: int | None = None,
-        continue_timeout_ms: int = 5000,
+        session_id: Annotated[str, Field(description="Debug session id returned by `debug_start`.")],
+        data: Annotated[
+            str | None,
+            Field(description="Input payload to write to inferior stdin (aliases: `write_data`, `send_data`)."),
+        ] = None,
+        write_data: Annotated[str | None, Field(description="Alias for `data`.")] = None,
+        send_data: Annotated[str | None, Field(description="Alias for `data`.")] = None,
+        encoding: Annotated[
+            Literal["utf-8", "hex", "base64"],
+            Field(description="Encoding of `data`: `'utf-8'` (default), `'hex'`, or `'base64'`."),
+        ] = "utf-8",
+        append_newline: Annotated[
+            bool, Field(description="Append `\\n` after decoded `data` (default false).")
+        ] = False,
+        expect_text: Annotated[
+            str | None, Field(description="Block/continue until this UTF-8 substring appears in stdout.")
+        ] = None,
+        expect_regex: Annotated[
+            str | None, Field(description="Block/continue until this regex matches stdout.")
+        ] = None,
+        expect_b64: Annotated[
+            str | None, Field(description="Block/continue until these base64-encoded raw bytes appear in stdout.")
+        ] = None,
+        expect_timeout_ms: Annotated[
+            int, Field(description="Max ms to wait for `expect_*` match before returning `ok=false, timed_out=true`.")
+        ] = 3000,
+        read_timeout_ms: Annotated[
+            int, Field(description="Short drain timeout in ms when neither `expect_*` nor `auto_continue` runs.")
+        ] = 100,
+        max_bytes: Annotated[int, Field(description="Max stdout bytes to return (default 8192).")] = 8192,
+        auto_continue: Annotated[
+            Literal["auto"] | bool,
+            Field(
+                description="'auto' (default): auto-continue when `paused_reason=='waiting_stdin'` (returns `error.code='needs_continue'` on user breakpoints); `true`: always continue; `false`: never continue."
+            ),
+        ] = "auto",
+        until_idle_ms: Annotated[
+            int | None,
+            Field(description="When continuing without `expect_*`, stop once stdout is idle for this many ms (default 150)."),
+        ] = None,
+        continue_timeout_ms: Annotated[
+            int, Field(description="Max ms to let the inferior run when continuing without `expect_*` (default 5000).")
+        ] = 5000,
     ) -> dict[str, Any]:
         effective_data = data if data is not None else (write_data if write_data is not None else send_data)
         return await _run_tool(
@@ -260,11 +313,15 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_run",
         description=(
-            "Control target execution (`run`, `restart`, `start`, `starti`, `continue`, `step_in`, `step_over`, "
-            "`stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, `reverse_continue`). "
-            "Supports event-driven stops: `until` / `until_pc`, `until_output`, `until_output_regex`, `until_idle_ms` "
-            "(stops immediately once output matches or goes idle instead of waiting full timeout). "
-            "Supports `include` field filtering and ultra-compact output when `waiting='stdin'`."
+            "Control target execution (`run`, `restart`, `start`, `starti`, `continue`, `continue_until_stdin`, "
+            "`step_in`, `step_over`, `stepi`, `nexti`, `finish`, `nextcall`, `nextret`, `nextsyscall`, "
+            "`reverse_continue`, `reverse_step`).\n\n"
+            "STOP CONDITIONS & STATE\n"
+            "- `action='continue_until_stdin'` (or `until_stdin=True` with `run`/`continue`): uses a temporary GDB "
+            "syscall entry catchpoint on `read(0, ...)` to stop the instant stdin is requested with ZERO SIGINT churn.\n"
+            "- Event-driven output stops: `until` / `until_pc`, `until_output`, `until_output_regex`, `until_idle_ms`.\n"
+            "- Always returns structured `inferior_state`, `paused_reason` (`'waiting_stdin'`|`'breakpoint'`|`'signal'`|`'exited'`), "
+            "and `needs_continue`; ultra-compact snapshot when `paused_reason=='waiting_stdin'`."
         ),
     )
     async def debug_run(
@@ -275,6 +332,7 @@ def create_mcp_server(
             "start",
             "starti",
             "continue",
+            "continue_until_stdin",
             "step_in",
             "step_over",
             "stepi",
@@ -288,6 +346,10 @@ def create_mcp_server(
         ] = "continue",
         until: str | None = None,
         until_pc: str | None = None,
+        until_stdin: Annotated[
+            bool,
+            Field(description="If true, stop on next `read(0, ...)` syscall entry without sending SIGINT."),
+        ] = False,
         until_output: str | None = None,
         until_output_regex: str | None = None,
         until_idle_ms: int | None = None,
@@ -302,7 +364,7 @@ def create_mcp_server(
             if action == "restart":
                 return mgr.restart_session(
                     session_id,
-                    start_action="run",
+                    start_action="until_stdin" if until_stdin else "run",
                     profile=profile,
                     timeout_ms=timeout_ms,
                 )
@@ -312,6 +374,7 @@ def create_mcp_server(
                 {
                     "action": action,
                     "until": until or until_pc,
+                    "until_stdin": until_stdin,
                     "count": count,
                     "profile": profile,
                     "full_regs": full_regs,
@@ -330,18 +393,37 @@ def create_mcp_server(
     @mcp.tool(
         name="debug_scenario",
         description=(
-            "Execute a batch of ordered debugging/I/O steps server-side in 1 turn. Supports step variables via "
-            "`extract` (formats: `{'var': {'regex': '...', 'group': 1, 'type': 'hex_int'|'str'|'u64_le'}}`, "
-            "`{'name': 'var', 'regex': '...'}`, or list `[{'name': 'var', ...}]`), computed payloads via "
-            "`data_expr` (`p64(leak + 0x10)`), assertions (`assert_expr` with scenario_vars or GDB exprs, `assert_mem`, "
-            "`assert_output` supporting `step: idx` or last step output), and `until_output`/`until_idle_ms`/`auto_continue`."
+            "Execute an ordered list of debugging/I/O/assertion steps server-side in 1 turn.\n\n"
+            "STEP OPS & FIELDS\n"
+            "- Execution: `run`, `start`, `starti`, `continue`, `continue_until_stdin`, `restart`, `step_*`, `finish` "
+            "(fields: `until`, `until_stdin`, `until_output`, `until_output_regex`, `until_idle_ms`, `timeout_ms`).\n"
+            "- `breakpoint`: `location` (or `specs`), `action` (`add`/`remove`/`toggle`/`list`), `condition`, `temporary`.\n"
+            "- `send`: `data` (aliases: `text`, `write_data`, `send_data`, or `data_expr` with `p64`/`u64`/vars), "
+            "`encoding` (`utf-8`/`hex`/`base64`), `append_newline`, optional `auto_continue`/`until_output`/`until_idle_ms`.\n"
+            "- `expect`: REQUIRES `expect_text` (aliases: `text`, `contains`), `expect_regex` (`regex`), or `expect_b64` (`b64`), "
+            "plus `timeout_ms`, `auto_continue` (default `'auto'`: automatically continues if paused at stdin or after `send`). "
+            "Never returns false-positive `ok=true` on empty/unmatched reads; timeout returns `ok=false, matched=false, timed_out=true`.\n"
+            "- `expect_and_send`: waits for `expect_*` first (auto-continuing if needed), then writes `data`/`data_expr`.\n"
+            "- `read_io`, `eval` (`expressions`), `inspect_context`, `inspect_memory`, `inspect_layout`, `inspect_heap`, `exec_raw`.\n"
+            "- Assertions & vars: `assert_output` (`contains`/`regex`/`step`), `assert_expr` (`expr`), `assert_mem` (`address`, `expected_hex`); "
+            "any step may attach `extract` (`{'name':'v','regex':'...','group':1,'type':'hex_int'|'str'|'u64_le'}` or `{'v':{...}}`).\n\n"
+            "EXAMPLE\n"
+            "`[{'op':'send','data':'1\\n'}, {'op':'expect','text':'choice: ','timeout_ms':3000}]`"
         ),
     )
     async def debug_scenario(
-        session_id: str,
-        steps: list[dict[str, Any]],
-        stop_on_error: bool = True,
-        initial_vars: dict[str, Any] | None = None,
+        session_id: Annotated[str, Field(description="Debug session id.")],
+        steps: Annotated[
+            list[dict[str, Any]],
+            Field(description="Non-empty list of step dicts, each with `'op'` and op-specific parameters."),
+        ],
+        stop_on_error: Annotated[
+            bool, Field(description="Stop executing remaining steps on the first failed step (default true).")
+        ] = True,
+        initial_vars: Annotated[
+            dict[str, Any] | None,
+            Field(description="Optional initial scenario variables available to `data_expr` and `assert_expr`."),
+        ] = None,
     ) -> dict[str, Any]:
         return await _run_tool(
             "debug_scenario",
@@ -512,12 +594,13 @@ def create_mcp_server(
         name="inspect_memory",
         description=(
             "Inspect process memory via pwndbg `telescope` (recursive pointer chains), `hexdump`, "
+            "`raw` (lossless `bytes_hex`, `bytes_b64`, and endian-aware `words_hex` without NUL truncation), "
             "`disasm`, or permission/mapping-filtered `search` (string, hex, or int)."
         ),
     )
     async def inspect_memory(
         session_id: str,
-        mode: Literal["telescope", "hexdump", "disasm", "search"] = "telescope",
+        mode: Literal["telescope", "hexdump", "raw", "disasm", "search"] = "telescope",
         address: str | None = None,
         count: int = 8,
         size: int = 64,
@@ -580,12 +663,13 @@ def create_mcp_server(
     @mcp.tool(
         name="inspect_heap",
         description=(
-            "GLibc heap inspector with multi-VMA symbol-free fallback and direct `main_arena_addr` bins parsing. "
-            "Views: `summary`, `tcache` (counts/entries/next/key + anomaly alerts), `bins`, `chunks`, `chunk_at`, "
-            "`diff` (compare against `diff_from` snapshot), and `pointers` (alias & dangling pointer scan). "
-            "For `view='bins'`, `bin_types` accepts canonical names `tcache`, `fastbins`, `unsortedbin`, `smallbins`, "
-            "`largebins` as well as shorthand/singular aliases (`fast`/`fastbin`, `unsorted`, `small`/`smallbin`, "
-            "`large`/`largebin`, `tcachebin`, `all`); unknown names return a validation error. "
+            "GLibc heap inspector with multi-VMA symbol-free fallback, automatic `main_arena` heuristic discovery "
+            "(covers stripped glibc 2.23–2.39+; reports `has_tcache=false` on pre-tcache glibc < 2.26), and direct "
+            "`main_arena_addr` bins parsing. Views: `summary`, `tcache` (counts/entries/next/key + anomaly alerts), "
+            "`bins`, `chunks`, `chunk_at`, `diff` (compare against `diff_from` snapshot), and `pointers` (alias & dangling "
+            "pointer scan). For `view='bins'`, `bin_types` accepts canonical names `tcache`, `fastbins`, `unsortedbin`, "
+            "`smallbins`, `largebins` as well as shorthand/singular aliases (`fast`/`fastbin`, `unsorted`, "
+            "`small`/`smallbin`, `large`/`largebin`, `tcachebin`, `all`); unknown names return a validation error. "
             "Optional `heap_start`/`heap_end` override detected `[heap]` bounds."
         ),
     )

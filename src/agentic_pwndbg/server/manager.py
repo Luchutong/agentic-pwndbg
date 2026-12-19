@@ -244,6 +244,9 @@ class SessionManager:
         follow_fork_mode: str | None = "parent",
         detach_on_fork: bool | None = None,
         ignore_signals: list[str] | None = None,
+        main_arena_addr: str | None = None,
+        auto_run: bool | str = False,
+        auto_run_timeout_ms: int = 10000,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         (
@@ -291,6 +294,43 @@ class SessionManager:
                     ld_path=eff_ld_path,
                 )
 
+        # Resolve effective libc file path for build-id reporting and automatic `.debug` matching
+        resolved_libc_file: str | None = None
+        if libc_path and os.path.isfile(str(Path(libc_path).expanduser())):
+            resolved_libc_file = str(Path(libc_path).expanduser().resolve())
+        elif eff_lib_path:
+            for d in str(eff_lib_path).split(":"):
+                if not d:
+                    continue
+                cand = Path(d).expanduser() / "libc.so.6"
+                if cand.is_file():
+                    resolved_libc_file = str(cand.resolve())
+                    break
+
+        launched_via_loader = bool(launch_binary and elf_inspect.is_dynamic_loader(launch_binary))
+        requested_custom_libc = bool(libc_path or library_path)
+        libc_override_applied = bool(launched_via_loader) if requested_custom_libc else None
+
+        auto_matched_debuginfo: dict[str, Any] | None = None
+        libc_build_id: str | None = None
+        ld_build_id: str | None = None
+        try:
+            from agentic_pwndbg.elf_reader import extract_build_id
+
+            # Only auto-pair custom libc `.debug` when the custom libc will actually be loaded!
+            if resolved_libc_file and libc_override_applied is not False:
+                libc_build_id = extract_build_id(resolved_libc_file)
+                extra_dbg_dirs = [d for d in (str(eff_lib_path).split(":") if eff_lib_path else []) if d]
+                find_dbg = getattr(elf_inspect, "find_matching_debuginfo", None)
+                if callable(find_dbg):
+                    auto_matched_debuginfo = find_dbg(
+                        resolved_libc_file, extra_dirs=extra_dbg_dirs or None
+                    )
+            if eff_ld_path and os.path.isfile(eff_ld_path):
+                ld_build_id = extract_build_id(eff_ld_path)
+        except Exception:
+            pass
+
         session = GdbSession(
             session_id=session_id,
             gdb_binary=self._gdb_binary,
@@ -302,6 +342,9 @@ class SessionManager:
             "binary": launch_binary,
             "target_binary": resolved_target,
             "symbol_files": list(symbol_files or []),
+            "libc_debuginfo_path": auto_matched_debuginfo["path"] if auto_matched_debuginfo else None,
+            "libc_debuginfo_build_id": auto_matched_debuginfo.get("build_id") if auto_matched_debuginfo else libc_build_id,
+            "main_arena_addr": main_arena_addr,
             "args": eff_args,
             "env": dict(env or {}),
             "cwd": cwd,
@@ -321,6 +364,7 @@ class SessionManager:
             "library_path": library_path,
             "libc_path": libc_path,
             "symbol_files": list(symbol_files or []),
+            "main_arena_addr": main_arena_addr,
             "args": list(args or []),
             "env": dict(env or {}),
             "cwd": cwd,
@@ -356,7 +400,6 @@ class SessionManager:
             self._sessions[session.session_id] = session
 
         profile = dict(init_res.get("profile") or {})
-        launched_via_loader = bool(launch_binary and elf_inspect.is_dynamic_loader(launch_binary))
         if target_elf_info and not target_elf_info.get("error"):
             if launched_via_loader:
                 profile["loader_binary"] = profile.get("binary")
@@ -371,8 +414,6 @@ class SessionManager:
             profile["target_elf"] = target_elf_info
 
         warnings: list[str] = []
-        requested_custom_libc = bool(libc_path or library_path)
-        libc_override_applied = bool(launched_via_loader) if requested_custom_libc else None
         if requested_custom_libc and not launched_via_loader:
             requested_src = libc_path or library_path
             warnings.append(
@@ -405,13 +446,117 @@ class SessionManager:
             out["detach_on_fork"] = init_res["detach_on_fork"]
         if libc_override_applied is not None:
             out["libc_override_applied"] = libc_override_applied
+        if resolved_libc_file:
+            out["libc_path"] = resolved_libc_file
+        if libc_build_id:
+            out["libc_build_id"] = libc_build_id
+        if eff_ld_path:
+            out["ld_path"] = eff_ld_path
+        if ld_build_id:
+            out["ld_build_id"] = ld_build_id
         if loader_match_info is not None:
             out["auto_matched_loader"] = loader_match_info
+        if auto_matched_debuginfo is not None:
+            out["auto_matched_debuginfo"] = auto_matched_debuginfo
         if glibc_compat is not None:
             out["glibc_compatibility"] = glibc_compat
         if warnings:
             out["warnings"] = warnings
+
+        # Optional auto_run on launch so caller gets a live inferior_pid & initial prompt in 1 call
+        if auto_run and mode == "launch":
+            run_mode = "until_stdin" if auto_run is True else str(auto_run)
+            if run_mode not in ("until_stdin", "run", "start", "starti"):
+                with self._lock:
+                    self._sessions.pop(session.session_id, None)
+                session.close()
+                raise ValueError(
+                    f"Unsupported auto_run: {auto_run!r} (expected bool or 'until_stdin'|'run'|'start'|'starti')"
+                )
+            run_params: dict[str, Any] = {
+                "action": "run" if run_mode == "until_stdin" else run_mode,
+                "until_stdin": run_mode == "until_stdin",
+                "profile": "minimal",
+            }
+            try:
+                initial_run = session.call(
+                    protocol.METHOD_RUN,
+                    run_params,
+                    timeout_ms=max(500, int(auto_run_timeout_ms)),
+                    interrupt_on_timeout=True,
+                )
+            except Exception:
+                with self._lock:
+                    self._sessions.pop(session.session_id, None)
+                session.close()
+                raise
+            out["initial_run"] = initial_run
+            if initial_run.get("inferior_pid"):
+                out["inferior_pid"] = initial_run["inferior_pid"]
+            for field in (
+                "inferior_state",
+                "paused_reason",
+                "needs_continue",
+                "waiting",
+                "waiting_mechanism",
+                "stdout_b64",
+                "stdout_hex",
+                "stdout_text_preview",
+            ):
+                if field in initial_run:
+                    out[field] = initial_run[field]
         return out
+
+    @staticmethod
+    def _validate_expect_patterns(
+        *,
+        expect_text: str | None = None,
+        expect_regex: str | None = None,
+        expect_b64: str | None = None,
+    ) -> None:
+        if expect_text is not None and expect_text == "":
+            raise ValueError("'expect_text' must be a non-empty string")
+        if expect_regex is not None:
+            if expect_regex == "":
+                raise ValueError("'expect_regex' must be a non-empty regular expression")
+            try:
+                compiled = re.compile(expect_regex.encode("utf-8"), re.DOTALL)
+            except re.error as exc:
+                raise ValueError(f"Invalid 'expect_regex': {exc}") from exc
+            if compiled.search(b"") is not None:
+                raise ValueError("'expect_regex' must not match an empty string")
+        if expect_b64 is not None:
+            try:
+                decoded = base64.b64decode(expect_b64, validate=True)
+            except Exception as exc:
+                raise ValueError(f"Invalid base64 in 'expect_b64': {exc}") from exc
+            if not decoded:
+                raise ValueError("'expect_b64' must decode to at least 1 byte")
+
+    @staticmethod
+    def _output_matches_expect(
+        raw_bytes: bytes,
+        *,
+        expect_text: str | None = None,
+        expect_regex: str | None = None,
+        expect_b64: str | None = None,
+    ) -> bool:
+        if not raw_bytes:
+            return False
+        if expect_text and expect_text.encode("utf-8") in raw_bytes:
+            return True
+        if expect_b64 is not None:
+            try:
+                decoded = base64.b64decode(expect_b64, validate=True)
+                if decoded and decoded in raw_bytes:
+                    return True
+            except Exception:
+                pass
+        if expect_regex:
+            m = re.search(expect_regex.encode("utf-8"), raw_bytes, re.DOTALL)
+            if m is not None and m.end() > m.start():
+                return True
+        return False
 
     def io_interact(
         self,
@@ -426,16 +571,65 @@ class SessionManager:
         expect_timeout_ms: int = 3000,
         read_timeout_ms: int = 100,
         max_bytes: int = 8192,
-        auto_continue: bool = False,
+        auto_continue: bool | str = "auto",
         until_idle_ms: int | None = None,
         continue_timeout_ms: int = 5000,
     ) -> dict[str, Any]:
-        """Unified PTY interaction with optional `auto_continue` and paused-state diagnostics."""
+        """Unified PTY interaction with `auto_continue='auto'|True|False` and structured pause diagnostics."""
         session = self.get_session(session_id)
         has_expect = any(x is not None for x in (expect_text, expect_regex, expect_b64))
+        if has_expect:
+            self._validate_expect_patterns(
+                expect_text=expect_text,
+                expect_regex=expect_regex,
+                expect_b64=expect_b64,
+            )
+
+        if isinstance(auto_continue, str):
+            norm_ac = auto_continue.strip().lower()
+            if norm_ac == "auto":
+                ac_mode: str = "auto"
+            elif norm_ac in ("true", "1", "yes"):
+                ac_mode = "true"
+            elif norm_ac in ("false", "0", "no"):
+                ac_mode = "false"
+            else:
+                raise ValueError(
+                    f"Unsupported auto_continue value: {auto_continue!r} (expected 'auto', true, or false)"
+                )
+        else:
+            ac_mode = "true" if auto_continue else "false"
+
+        should_continue = False
+        if ac_mode == "true":
+            should_continue = True
+        elif ac_mode == "auto" and session.inferior_state == "paused":
+            if session.last_paused_reason == "waiting_stdin" and (data is not None or has_expect):
+                should_continue = True
+            elif session.last_paused_reason not in (None, "waiting_stdin") and (
+                data is not None or has_expect
+            ):
+                # Do not silently blow past a user breakpoint or crash signal; return structured error
+                return {
+                    "ok": False,
+                    "bytes_written": 0,
+                    "inferior_state": session.inferior_state,
+                    "paused_reason": session.last_paused_reason,
+                    "needs_continue": True,
+                    "error": {
+                        "code": protocol.ERR_NEEDS_CONTINUE,
+                        "stage": "debug_io",
+                        "message": (
+                            f"Inferior is paused ({session.last_paused_reason}); refusing to silently "
+                            "continue under auto_continue='auto'. Pass auto_continue=true or call "
+                            "`debug_run(action='continue')`."
+                        ),
+                        "recoverable": True,
+                    },
+                }
 
         # Auto-continue workflow: write -> continue until expect/idle/stop
-        if auto_continue:
+        if should_continue:
             written = 0
             if data is not None:
                 written = session.io.write(
@@ -444,14 +638,50 @@ class SessionManager:
             run_res = session.call(
                 protocol.METHOD_RUN,
                 {"action": "continue", "profile": "minimal"},
-                timeout_ms=max(expect_timeout_ms, continue_timeout_ms),
+                timeout_ms=max(expect_timeout_ms, continue_timeout_ms)
+                if not has_expect
+                else expect_timeout_ms,
                 interrupt_on_timeout=True,
                 until_output=expect_text,
                 until_output_regex=expect_regex,
+                until_output_b64=expect_b64,
                 until_idle_ms=until_idle_ms or (150 if not has_expect else None),
+                io_drain_max_bytes=max(8192, max_bytes),
             )
             run_res["bytes_written"] = written
             run_res["auto_continued"] = True
+            matched_raw = bool(run_res.pop("_expect_matched_raw", False))
+            if has_expect:
+                raw_out = b""
+                if run_res.get("stdout_b64"):
+                    try:
+                        raw_out = base64.b64decode(run_res["stdout_b64"])
+                    except Exception:
+                        raw_out = b""
+                matched = (
+                    matched_raw
+                    or run_res.get("until_matched")
+                    in ("until_output", "until_output_regex", "until_output_b64")
+                    or self._output_matches_expect(
+                        raw_out,
+                        expect_text=expect_text,
+                        expect_regex=expect_regex,
+                        expect_b64=expect_b64,
+                    )
+                )
+                run_res["matched"] = bool(matched)
+                if not matched:
+                    run_res["ok"] = False
+                    run_res["timed_out"] = True
+                    run_res.setdefault(
+                        "error",
+                        {
+                            "code": protocol.ERR_TIMEOUT,
+                            "stage": "debug_io",
+                            "message": "Expected output pattern was not observed before inferior stopped or timed out.",
+                            "recoverable": True,
+                        },
+                    )
             return run_res
 
         if has_expect:
@@ -467,17 +697,31 @@ class SessionManager:
                 written = session.io.write(
                     data, encoding=encoding, append_newline=append_newline  # type: ignore[arg-type]
                 )
+            matched = bool(exp.get("matched", False))
             out: dict[str, Any] = {
-                "ok": bool(exp.get("matched", False)),
+                "ok": matched,
                 "bytes_written": written,
                 "inferior_state": session.inferior_state,
+                "paused_reason": session.last_paused_reason,
+                "needs_continue": session.inferior_state == "paused",
                 **exp,
             }
-            if not exp.get("matched") and session.inferior_state == "paused":
-                out["hint"] = (
-                    "Inferior is currently paused (e.g. stopped on breakpoint or SIGINT at read()). "
-                    "Pass `auto_continue=true` or call `debug_run(action='continue')` so the target can produce/consume I/O."
-                )
+            if not matched:
+                out["timed_out"] = True
+                if session.inferior_state == "paused":
+                    out["error"] = {
+                        "code": protocol.ERR_NEEDS_CONTINUE,
+                        "stage": "debug_io",
+                        "message": (
+                            f"Inferior is paused ({session.last_paused_reason or 'paused'}) while waiting for expected output. "
+                            "Pass auto_continue=true (or 'auto' when waiting_stdin) or call debug_run(action='continue')."
+                        ),
+                        "recoverable": True,
+                    }
+                    out["hint"] = (
+                        "Inferior is currently paused (e.g. stopped on breakpoint or SIGINT at read()). "
+                        "Pass `auto_continue=true` or call `debug_run(action='continue')` so the target can produce/consume I/O."
+                    )
             return out
 
         written = 0
@@ -490,6 +734,8 @@ class SessionManager:
             "ok": True,
             "bytes_written": written,
             "inferior_state": session.inferior_state,
+            "paused_reason": session.last_paused_reason,
+            "needs_continue": session.inferior_state == "paused",
             **delta,
         }
         if written > 0 and delta.get("bytes_read", 0) == 0 and session.inferior_state == "paused":
@@ -547,9 +793,15 @@ class SessionManager:
                 "profile": recreated.get("profile", {}),
             }
 
+        run_params: dict[str, Any] = {
+            "action": "run" if start_action == "until_stdin" else start_action,
+            "until_stdin": start_action == "until_stdin",
+            "profile": profile,
+            "full_regs": True,
+        }
         run_res = new_session.call(
             protocol.METHOD_RUN,
-            {"action": start_action, "profile": profile, "full_regs": True},
+            run_params,
             timeout_ms=timeout_ms,
             interrupt_on_timeout=True,
         )
@@ -580,6 +832,7 @@ class SessionManager:
         scenario_vars: dict[str, Any] = dict(initial_vars or {})
         step_outputs: dict[int, bytes] = {}
         last_output_step: tuple[int, bytes] | None = None
+        scenario_state: dict[str, Any] = {"pending_pty_input": False}
         results: list[dict[str, Any]] = []
         all_ok = True
 
@@ -608,6 +861,7 @@ class SessionManager:
                     scenario_vars,
                     step_outputs=step_outputs,
                     last_output_step=last_output_step,
+                    scenario_state=scenario_state,
                 )
                 if res.get("stdout_b64"):
                     try:
@@ -621,10 +875,15 @@ class SessionManager:
                     extracted = _extract_scenario_vars(raw_step["extract"], res, scenario_vars)
                     res["extracted"] = extracted
             except Exception as exc:
+                err_code = (
+                    protocol.ERR_INVALID_REQUEST
+                    if isinstance(exc, ValueError)
+                    else protocol.ERR_INTERNAL
+                )
                 res = {
                     "ok": False,
                     "error": {
-                        "code": protocol.ERR_INTERNAL,
+                        "code": err_code,
                         "stage": f"scenario_step_{idx}:{op}",
                         "message": str(exc),
                         "recoverable": True,
@@ -652,14 +911,15 @@ class SessionManager:
         }
 
     def _resolve_send_payload(
-        self, step: dict[str, Any], scenario_vars: dict[str, Any]
+        self, step: dict[str, Any], scenario_vars: dict[str, Any], *, allow_text_alias: bool = True
     ) -> tuple[str | None, str]:
-        """Resolve unified data aliases (`data_expr` / `data_b64_expr` / `data` / `write_data` / `send_data`)."""
+        """Resolve unified data aliases (`data_expr` / `data_b64_expr` / `data` / `write_data` / `send_data` / `text`)."""
         expr = step.get("data_expr") or step.get("data_b64_expr")
         if expr is not None:
             raw = _eval_data_expr(str(expr), scenario_vars)
             return base64.b64encode(raw).decode("ascii"), "base64"
-        for key in ("data", "write_data", "send_data"):
+        keys = ("data", "write_data", "send_data", "text") if allow_text_alias else ("data", "write_data", "send_data")
+        for key in keys:
             if key in step and step[key] is not None:
                 return str(step[key]), str(step.get("encoding") or "utf-8")
         return None, str(step.get("encoding") or "utf-8")
@@ -674,12 +934,15 @@ class SessionManager:
         *,
         step_outputs: dict[int, bytes] | None = None,
         last_output_step: tuple[int, bytes] | None = None,
+        scenario_state: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
+        state = scenario_state if scenario_state is not None else {"pending_pty_input": False}
         if op in (
             "run",
             "start",
             "starti",
             "continue",
+            "continue_until_stdin",
             "step_in",
             "step_over",
             "stepi",
@@ -689,11 +952,13 @@ class SessionManager:
             "nextret",
             "nextsyscall",
         ):
+            state["pending_pty_input"] = False
             return session.call(
                 protocol.METHOD_RUN,
                 {
                     "action": op,
                     "until": step.get("until") or step.get("until_pc") or step.get("until_breakpoint"),
+                    "until_stdin": bool(step.get("until_stdin", False)),
                     "count": int(step.get("count") or 1),
                     "profile": str(step.get("profile") or "minimal"),
                     "full_regs": bool(step.get("full_regs", False)),
@@ -704,9 +969,11 @@ class SessionManager:
                 interrupt_on_timeout=True,
                 until_output=step.get("until_output"),
                 until_output_regex=step.get("until_output_regex"),
+                until_output_b64=step.get("until_output_b64"),
                 until_idle_ms=int(step["until_idle_ms"]) if step.get("until_idle_ms") is not None else None,
             )
         if op == "restart":
+            state["pending_pty_input"] = False
             return self.restart_session(
                 session_id,
                 start_action=str(step.get("start_action") or "run"),
@@ -735,10 +1002,22 @@ class SessionManager:
                 },
             )
         if op == "send":
-            payload, enc = self._resolve_send_payload(step, scenario_vars)
+            payload, enc = self._resolve_send_payload(step, scenario_vars, allow_text_alias=True)
             if payload is None:
-                raise ValueError("'send' step requires 'data', 'write_data', 'send_data', or 'data_expr'")
-            if step.get("auto_continue"):
+                raise ValueError("'send' step requires 'data', 'text', 'write_data', 'send_data', or 'data_expr'")
+            has_inline_wait = any(
+                step.get(k) is not None
+                for k in ("until_output", "until_output_regex", "until_idle_ms", "expect_text", "expect_regex", "expect_b64")
+            )
+            step_ac = step.get("auto_continue")
+            explicit_false = step_ac is False or (
+                isinstance(step_ac, str) and step_ac.strip().lower() in ("false", "0", "no")
+            )
+            explicit_true = step_ac is True or (
+                isinstance(step_ac, str) and step_ac.strip().lower() in ("true", "1", "yes")
+            )
+            if not explicit_false and (explicit_true or has_inline_wait):
+                state["pending_pty_input"] = False
                 return self.io_interact(
                     session_id,
                     data=payload,
@@ -746,6 +1025,8 @@ class SessionManager:
                     append_newline=bool(step.get("append_newline", False)),
                     expect_text=step.get("until_output") or step.get("expect_text"),
                     expect_regex=step.get("until_output_regex") or step.get("expect_regex"),
+                    expect_b64=step.get("expect_b64"),
+                    expect_timeout_ms=int(step.get("timeout_ms") or step.get("expect_timeout_ms") or 5000),
                     auto_continue=True,
                     until_idle_ms=int(step["until_idle_ms"]) if step.get("until_idle_ms") is not None else None,
                     continue_timeout_ms=int(step.get("timeout_ms") or 5000),
@@ -755,21 +1036,62 @@ class SessionManager:
                 encoding=enc,  # type: ignore[arg-type]
                 append_newline=bool(step.get("append_newline", False)),
             )
-            return {"ok": True, "bytes_written": written}
+            state["pending_pty_input"] = True
+            return {
+                "ok": True,
+                "bytes_written": written,
+                "inferior_state": session.inferior_state,
+                "paused_reason": session.last_paused_reason,
+                "needs_continue": session.inferior_state == "paused",
+            }
         if op in ("expect", "expect_and_send"):
-            payload, enc = self._resolve_send_payload(step, scenario_vars)
-            return self.io_interact(
+            exp_text = step.get("expect_text")
+            if exp_text is None:
+                exp_text = step.get("text") if step.get("text") is not None else step.get("contains")
+            exp_regex = step.get("expect_regex") if step.get("expect_regex") is not None else step.get("regex")
+            exp_b64 = step.get("expect_b64") if step.get("expect_b64") is not None else step.get("b64")
+            if exp_text is None and exp_regex is None and exp_b64 is None:
+                raise ValueError(
+                    f"'{op}' step requires 'expect_text' (or 'text'/'contains'), "
+                    "'expect_regex' (or 'regex'), or 'expect_b64' (or 'b64')"
+                )
+            payload, enc = (
+                self._resolve_send_payload(step, scenario_vars, allow_text_alias=False)
+                if op == "expect_and_send"
+                else (None, "utf-8")
+            )
+            if op == "expect_and_send" and payload is None:
+                raise ValueError(
+                    "'expect_and_send' step requires 'data', 'write_data', 'send_data', or 'data_expr'"
+                )
+            step_ac = step.get("auto_continue", "auto")
+            effective_ac: bool | str = step_ac
+            if step_ac == "auto" and session.inferior_state == "paused":
+                if state.get("pending_pty_input") or session.last_paused_reason == "waiting_stdin":
+                    effective_ac = True
+
+            # Wait for expected output first (continuing if needed); never send payload before prompt arrives!
+            exp_res = self.io_interact(
                 session_id,
-                data=payload,
-                encoding=enc,
-                append_newline=bool(step.get("append_newline", False)),
-                expect_text=step.get("expect_text"),
-                expect_regex=step.get("expect_regex"),
-                expect_b64=step.get("expect_b64"),
+                data=None,
+                expect_text=exp_text,
+                expect_regex=exp_regex,
+                expect_b64=exp_b64,
                 expect_timeout_ms=int(step.get("timeout_ms") or step.get("expect_timeout_ms") or 3000),
                 max_bytes=int(step.get("max_bytes") or 65536),
-                auto_continue=bool(step.get("auto_continue", False)),
+                auto_continue=effective_ac,
             )
+            if exp_res.get("auto_continued"):
+                state["pending_pty_input"] = False
+            if op == "expect_and_send" and exp_res.get("ok") and payload is not None:
+                written = session.io.write(
+                    payload,
+                    encoding=enc,  # type: ignore[arg-type]
+                    append_newline=bool(step.get("append_newline", False)),
+                )
+                exp_res["bytes_written"] = written
+                state["pending_pty_input"] = True
+            return exp_res
         if op == "read_io":
             delta = session.io.read_delta(
                 timeout_ms=int(step.get("timeout_ms") or 100),

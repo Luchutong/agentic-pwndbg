@@ -12,7 +12,10 @@ from functools import cache
 from pathlib import Path
 from typing import Any
 
+from agentic_pwndbg.elf_reader import SHT_NOBITS, ElfFile, extract_build_id
+
 _SYSTEM_LIBRARY_DIRS = (Path("/lib/x86_64-linux-gnu"), Path("/usr/lib/x86_64-linux-gnu"))
+_BUILD_ID_DEBUG_DIR = Path("/usr/lib/debug/.build-id")
 _LOADER_VALUE_OPTIONS = {
     "--argv0",
     "--audit",
@@ -104,10 +107,12 @@ def _elf_identity(output: str) -> tuple[str, ...]:
 def inspect_elf_file(path: str | Path) -> dict[str, Any]:
     """Return ELF headers, dependencies and hardening metadata from readelf."""
     resolved = Path(path).expanduser().resolve()
+    build_id = extract_build_id(resolved)
     output = _run_tool("readelf", "-h", "-l", "-d", "-s", "-W", resolved)
     if output is None:
         return {
             "path": str(resolved),
+            "build_id": build_id,
             "arch": None,
             "elf_type": None,
             "entry_point": None,
@@ -143,6 +148,7 @@ def inspect_elf_file(path: str | Path) -> dict[str, Any]:
 
     return {
         "path": str(resolved),
+        "build_id": build_id,
         "arch": arch,
         "elf_type": elf_type,
         "entry_point": entry,
@@ -321,10 +327,96 @@ def _library_directories(
                 yield root, directory, files
 
 
+def _debug_files(directory: Path) -> list[Path]:
+    try:
+        return sorted(directory.iterdir())
+    except OSError:
+        return []
+
+
+def _debug_sections(elf: ElfFile) -> dict[str, int]:
+    return {
+        sec.name: sec.size
+        for sec in elf.sections
+        if sec.type != SHT_NOBITS
+        and 0 < sec.size <= len(elf.raw) - sec.offset
+        and (sec.name == ".symtab" or sec.name.startswith((".debug_", ".zdebug_")))
+    }
+
+
+def find_matching_debuginfo(
+    binary_path: str | Path, extra_dirs: list[str] | None = None
+) -> dict[str, Any] | None:
+    """Find a separate local ELF containing debug information for a binary."""
+    try:
+        binary = Path(binary_path).expanduser().absolute()
+        binary_resolved = binary.resolve()
+    except (OSError, ValueError, RuntimeError):
+        return None
+    target_bid = extract_build_id(binary)
+    try:
+        binary_stat = binary.stat()
+    except OSError:
+        binary_stat = None
+
+    @cache
+    def target_debug_sections() -> dict[str, int]:
+        try:
+            return _debug_sections(ElfFile.from_path(binary))
+        except (OSError, ValueError):
+            return {}
+
+    def match(candidate: Path, method: str = "exact_build_id") -> dict[str, Any] | None:
+        try:
+            resolved = candidate.resolve()
+            if resolved == binary_resolved or (
+                binary_stat is not None and os.path.samestat(resolved.stat(), binary_stat)
+            ):
+                return None
+            elf = ElfFile.from_path(resolved)
+        except (OSError, ValueError, RuntimeError):
+            return None
+        if method == "exact_build_id" and elf.build_id != target_bid:
+            return None
+        sections = _debug_sections(elf)
+        if not sections:
+            return None
+        if candidate.parent.name == "debug":
+            target_sections = target_debug_sections()
+            if not any(size > target_sections.get(name, 0) for name, size in sections.items()):
+                return None
+        return {"path": str(resolved), "build_id": target_bid, "match": method}
+
+    parent = binary.parent
+    if target_bid is None:
+        return match(parent / ".debug" / binary.name, "colocated_filename")
+
+    for directory in (parent / ".debug", parent / "debug", parent.parent / ".debug"):
+        for candidate in _debug_files(directory):
+            name = candidate.name
+            if name == binary.name or fnmatchcase(name, "libc-*.so*") or name.endswith(".debug"):
+                if result := match(candidate):
+                    return result
+
+    if len(target_bid) >= 4:
+        candidate = _BUILD_ID_DEBUG_DIR / target_bid[:2] / f"{target_bid[2:]}.debug"
+        if result := match(candidate):
+            return result
+
+    for _, directory, _ in _library_directories(extra_dirs, nearby=parent):
+        for subdir in (".debug", "debug"):
+            for candidate in _debug_files(directory / subdir):
+                if result := match(candidate):
+                    return result
+    return None
+
+
 def list_available_libcs(extra_dirs: list[str] | None = None) -> list[dict[str, Any]]:
     """Discover local libc installations within four directory levels of the search roots."""
     found: dict[tuple[Path, Path | None], dict[str, Any]] = {}
     for root, directory, files in _library_directories(extra_dirs):
+        if ".debug" in directory.relative_to(root).parts:
+            continue
         libc, loaders = _local_libc_and_loaders(directory, files=files)
         if libc is None:
             continue
@@ -354,11 +446,51 @@ def list_available_libcs(extra_dirs: list[str] | None = None) -> list[dict[str, 
                 )
                 if definition is not None:
                     version = definition.removeprefix("GLIBC_")
+        build_id = extract_build_id(libc)
+        debug_dir = directory / ".debug"
+        debug_file: Path | None = None
+        if debug_dir.is_dir():
+            candidates = list(
+                dict.fromkeys(
+                    [
+                        *(
+                            candidate
+                            for name in dict.fromkeys((libc.name, resolved_pair[0].name))
+                            for candidate in (debug_dir / name, debug_dir / f"{name}.debug")
+                        ),
+                        *_debug_files(debug_dir),
+                    ]
+                )
+            )
+            for candidate in candidates:
+                try:
+                    resolved_cand = candidate.resolve()
+                    if resolved_cand == resolved_pair[0]:
+                        continue
+                    elf_cand = ElfFile.from_path(resolved_cand)
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                if not _debug_sections(elf_cand):
+                    continue
+                if build_id is not None:
+                    if elf_cand.build_id == build_id:
+                        debug_file = resolved_cand
+                        break
+                elif candidate.name in (
+                    libc.name,
+                    f"{libc.name}.debug",
+                    resolved_pair[0].name,
+                    f"{resolved_pair[0].name}.debug",
+                ):
+                    debug_file = resolved_cand
+                    break
         found[resolved_pair] = {
             "dir": str(directory),
             "libc": str(libc),
             "ld": str(loader) if loader else None,
             "version": version,
+            "build_id": build_id,
+            "debug_symbols": str(debug_file) if debug_file is not None else None,
         }
     return list(found.values())
 

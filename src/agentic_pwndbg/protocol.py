@@ -41,6 +41,7 @@ ERR_GDB_ERROR = "gdb_error"
 ERR_PWNDBG_UNAVAILABLE = "pwndbg_unavailable"
 ERR_NO_PROCESS = "no_process"
 ERR_TIMEOUT = "timeout"
+ERR_NEEDS_CONTINUE = "needs_continue"
 ERR_BRIDGE_DISCONNECTED = "bridge_disconnected"
 ERR_INTERNAL = "internal_error"
 

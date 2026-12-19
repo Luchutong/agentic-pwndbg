@@ -1,0 +1,228 @@
+"""End-to-end GDB/pwndbg integration tests for v0.5.0 fixes."""
+
+from __future__ import annotations
+
+import base64
+import subprocess
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from agentic_pwndbg import protocol
+from agentic_pwndbg.server.manager import SessionManager
+
+FIXTURES_DIR = Path(__file__).parent / "fixtures"
+BIN_DIR = FIXTURES_DIR / "bin"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def build_fixtures() -> None:
+    subprocess.run(["make", "-C", str(FIXTURES_DIR), "all"], check=True)
+
+
+@pytest.fixture
+def manager() -> Iterator[SessionManager]:
+    mgr = SessionManager()
+    try:
+        yield mgr
+    finally:
+        mgr.close_all()
+
+
+def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
+    manager: SessionManager,
+) -> None:
+    """Verify zero-SIGINT auto_run, debug_io auto_continue='auto', and breakpoint protection."""
+    target = str(BIN_DIR / "target_interactive")
+
+    # 1. debug_start(auto_run=True) reaches first read(0) via syscall catchpoint (zero SIGINT!)
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        gdbinit_mode="pwndbg_only",
+        auto_run=True,
+    )
+    assert started["ok"] is True
+    assert isinstance(started["inferior_pid"], int) and started["inferior_pid"] > 0
+    assert started["paused_reason"] == "waiting_stdin"
+    assert started["waiting"] == "stdin"
+    assert started["waiting_mechanism"] == "syscall_entry"
+    assert started["needs_continue"] is True
+    assert "READY" in started.get("stdout_text_preview", "")
+
+    sid = started["session_id"]
+
+    # 2. debug_io with default auto_continue='auto' auto-continues from waiting_stdin
+    io_res = manager.io_interact(
+        sid,
+        data="hello\n",
+        expect_text="LEN=6 HEX0=68",
+        expect_timeout_ms=3000,
+    )
+    assert io_res["ok"] is True
+    assert io_res["matched"] is True
+    assert io_res["auto_continued"] is True
+    assert io_res["bytes_written"] == 6
+
+    # 3. Restart to `start` (paused at user breakpoint `main`), verify auto_continue='auto' refuses to pass bp
+    restarted = manager.restart_session(sid, start_action="start", profile="minimal")
+    assert restarted["ok"] is True
+    assert restarted["paused_reason"] == "breakpoint"
+    assert restarted["needs_continue"] is True
+
+    blocked = manager.io_interact(sid, data="hi\n", expect_text="LEN=3")
+    assert blocked["ok"] is False
+    assert blocked["error"]["code"] == protocol.ERR_NEEDS_CONTINUE
+    assert blocked["paused_reason"] == "breakpoint"
+    assert blocked["needs_continue"] is True
+    assert blocked["bytes_written"] == 0
+
+    # 4. continue_until_stdin from main reaches read(0) cleanly without SIGINT
+    session = manager.get_session(sid)
+    to_stdin = session.call(
+        protocol.METHOD_RUN,
+        {"action": "continue_until_stdin", "profile": "minimal"},
+        timeout_ms=5000,
+        interrupt_on_timeout=True,
+    )
+    assert to_stdin["ok"] is True
+    assert to_stdin["paused_reason"] == "waiting_stdin"
+    assert to_stdin["waiting_mechanism"] == "syscall_entry"
+
+    # 5. expect_b64 + auto_continue='auto' succeeds
+    b64_needle = base64.b64encode(b"LEN=6 HEX0=77").decode("ascii")
+    b64_res = manager.io_interact(
+        sid,
+        data="world\n",
+        expect_b64=b64_needle,
+        expect_timeout_ms=3000,
+        auto_continue="auto",
+    )
+    assert b64_res["ok"] is True
+    assert b64_res["matched"] is True
+
+    # 6. Restart with start_action="until_stdin" reaches read(0) cleanly without SIGINT,
+    #    and unmatched expect MUST fail with ok=False, matched=False, timed_out=True
+    restarted_stdin = manager.restart_session(sid, start_action="until_stdin", profile="minimal")
+    assert restarted_stdin["ok"] is True
+    assert restarted_stdin["paused_reason"] == "waiting_stdin"
+    assert restarted_stdin["waiting_mechanism"] == "syscall_entry"
+
+    miss = manager.io_interact(
+        sid,
+        data="nope\n",
+        expect_text="DEFINITELY_NEVER_PRINTED",
+        expect_timeout_ms=400,
+        auto_continue=True,
+    )
+    assert miss["ok"] is False
+    assert miss["matched"] is False
+    assert miss["timed_out"] is True
+
+
+def test_v05_debug_scenario_send_expect_no_false_positive(manager: SessionManager) -> None:
+    """debug_scenario [send, expect] auto-continues cleanly and rejects missing patterns / timeouts."""
+    target = str(BIN_DIR / "target_interactive")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        gdbinit_mode="pwndbg_only",
+        auto_run=True,
+    )
+    assert started["ok"] is True
+    sid = started["session_id"]
+
+    # 1. [send, expect] using shorthand `text` alias auto-continues and matches real output
+    scen = manager.run_scenario(
+        sid,
+        [
+            {"op": "send", "data": "alpha\n"},
+            {"op": "expect", "text": "LEN=6 HEX0=61", "timeout_ms": 3000},
+            {"op": "restart", "start_action": "until_stdin"},
+            {"op": "send", "text": "beta\n"},
+            {"op": "expect", "regex": r"LEN=5 HEX0=62", "timeout_ms": 3000},
+        ],
+    )
+    assert scen["ok"] is True, f"scenario failed: {scen}"
+    assert scen["steps_executed"] == 5
+    assert scen["results"][1]["matched"] is True
+    assert scen["results"][4]["matched"] is True
+
+    # 2. Missing expect pattern MUST return ERR_INVALID_REQUEST (never ok=True with bytes_read=0!)
+    bad_scen = manager.run_scenario(
+        sid,
+        [{"op": "expect", "timeout_ms": 500}],
+    )
+    assert bad_scen["ok"] is False
+    assert bad_scen["results"][0]["error"]["code"] == protocol.ERR_INVALID_REQUEST
+
+    # 3. Unmatched expect MUST fail with timed_out=True
+    timeout_scen = manager.run_scenario(
+        sid,
+        [
+            {"op": "restart", "start_action": "until_stdin"},
+            {"op": "send", "data": "gamma\n"},
+            {"op": "expect", "text": "NEVER_SEEN_TOKEN", "timeout_ms": 400},
+        ],
+    )
+    assert timeout_scen["ok"] is False
+    assert timeout_scen["results"][2]["ok"] is False
+    assert timeout_scen["results"][2]["matched"] is False
+    assert timeout_scen["results"][2]["timed_out"] is True
+
+
+def test_v05_raw_memory_libc_build_id_and_heuristic_main_arena(manager: SessionManager) -> None:
+    """Verify inspect_memory(mode='raw'), libc build_id, and zero-symbol heuristic main_arena in plain_gdb."""
+    target = str(BIN_DIR / "target_heap")
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        gdbinit_mode="plain_gdb",  # forces nosym path (no pwndbg!)
+    )
+    assert started["ok"] is True
+    sid = started["session_id"]
+    session = manager.get_session(sid)
+
+    session.call(
+        protocol.METHOD_BREAKPOINTS,
+        {"action": "add", "specs": [{"location": "heap_inspect_point"}]},
+    )
+    hit = session.call(
+        protocol.METHOD_RUN,
+        {"action": "run", "profile": "minimal"},
+        timeout_ms=10000,
+        interrupt_on_timeout=True,
+    )
+    assert hit["ok"] is True
+    assert hit["stop_reason"] == "breakpoint"
+
+    # 1. inspect_memory(mode="raw") returns lossless bytes_hex, bytes_b64, and words_hex
+    raw_mem = session.call(
+        protocol.METHOD_INSPECT_MEMORY,
+        {"mode": "raw", "address": "$rsp", "size": 32},
+    )
+    assert raw_mem["ok"] is True
+    assert raw_mem["mode"] == "raw"
+    assert raw_mem["size"] == 32
+    raw_bytes = bytes.fromhex(raw_mem["bytes_hex"])
+    assert len(raw_bytes) == 32
+    assert base64.b64decode(raw_mem["bytes_b64"]) == raw_bytes
+    assert len(raw_mem["words_hex"]) == 4
+
+    # 2. inspect_layout(view="libc") includes GNU build_id
+    libc_layout = session.call(protocol.METHOD_INSPECT_LAYOUT, {"view": "libc"})
+    assert libc_layout["ok"] is True
+    assert libc_layout["loaded"] is True
+    assert isinstance(libc_layout.get("build_id"), str) and len(libc_layout["build_id"]) >= 16
+
+    # 3. In plain_gdb (no pwndbg), inspect_heap(view="bins") auto-discovers main_arena and reads unsortedbin!
+    bins = session.call(
+        protocol.METHOD_INSPECT_HEAP,
+        {"view": "bins", "bin_types": ["unsorted", "tcache"]},
+    )
+    assert bins["ok"] is True
+    assert bins["mode"] == "main_arena_heuristic"
+    assert bins.get("main_arena") is not None
+    assert bins.get("main_arena_method") in ("malloc_hook_anchor", "top_chunk_scan")
+    assert len(bins["bins"]["unsortedbin"]) >= 1

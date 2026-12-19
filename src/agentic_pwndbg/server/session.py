@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import collections
 import os
 import re
@@ -96,6 +97,7 @@ class GdbSession:
         self._log_thread: threading.Thread | None = None
         self.inferior_pid: int | None = None
         self.inferior_state: str = "not_started"
+        self.last_paused_reason: str | None = None
         self.pwndbg_loaded: bool = False
         self.pwndbg_version: str | None = None
         self.init_params: dict[str, Any] = {}
@@ -295,15 +297,17 @@ class GdbSession:
         *,
         until_output: str | None = None,
         until_output_regex: str | None = None,
+        until_output_b64: str | None = None,
         until_idle_ms: int | None = None,
     ) -> tuple[threading.Event, dict[str, Any], threading.Thread | None]:
         """Watch unread PTY output concurrently while GDB runs and send SIGINT as soon as condition hits."""
         stop_watch = threading.Event()
         trigger: dict[str, Any] = {"reason": None}
-        if not until_output and not until_output_regex and not until_idle_ms:
+        if not until_output and not until_output_regex and not until_output_b64 and not until_idle_ms:
             return stop_watch, trigger, None
 
         needle = until_output.encode("utf-8") if until_output else None
+        b64_needle = base64.b64decode(until_output_b64) if until_output_b64 else None
         regex = re.compile(until_output_regex.encode("utf-8"), re.DOTALL) if until_output_regex else None
         idle_s = max(0.03, until_idle_ms / 1000.0) if until_idle_ms else None
 
@@ -319,6 +323,10 @@ class GdbSession:
                 unread = _peek_unread()
                 if needle is not None and needle in unread:
                     trigger["reason"] = "until_output"
+                    self._interrupt_inferior()
+                    return
+                if b64_needle is not None and b64_needle in unread:
+                    trigger["reason"] = "until_output_b64"
                     self._interrupt_inferior()
                     return
                 if regex is not None and regex.search(unread):
@@ -350,7 +358,9 @@ class GdbSession:
         apply_budget: bool = True,
         until_output: str | None = None,
         until_output_regex: str | None = None,
+        until_output_b64: str | None = None,
         until_idle_ms: int | None = None,
+        io_drain_max_bytes: int = 8192,
     ) -> dict[str, Any]:
         """Send one NDJSON RPC request and return the structured response dict."""
         if self.closed or self._sock is None:
@@ -380,6 +390,7 @@ class GdbSession:
             stop_watch, trigger, watcher_thread = self._start_io_stop_watcher(
                 until_output=until_output if is_exec_method else None,
                 until_output_regex=until_output_regex if is_exec_method else None,
+                until_output_b64=until_output_b64 if is_exec_method else None,
                 until_idle_ms=until_idle_ms if is_exec_method else None,
             )
             self._sock.settimeout(timeout_s)
@@ -410,7 +421,14 @@ class GdbSession:
                     }
                 resp["timed_out"] = True
                 resp["timeout_ms"] = timeout_ms
-                self._sync_metadata_and_io(method, resp)
+                self._sync_metadata_and_io(
+                    method,
+                    resp,
+                    until_output=until_output,
+                    until_output_regex=until_output_regex,
+                    until_output_b64=until_output_b64,
+                    io_drain_max_bytes=io_drain_max_bytes,
+                )
                 return self._finalize(resp, method, apply_budget=apply_budget)
             except OSError as exc:
                 raise RuntimeError(f"Bridge socket error during '{method}': {exc}") from exc
@@ -421,10 +439,26 @@ class GdbSession:
 
             if trigger.get("reason"):
                 resp["until_matched"] = trigger["reason"]
-            self._sync_metadata_and_io(method, resp)
+            self._sync_metadata_and_io(
+                method,
+                resp,
+                until_output=until_output,
+                until_output_regex=until_output_regex,
+                until_output_b64=until_output_b64,
+                io_drain_max_bytes=io_drain_max_bytes,
+            )
             return self._finalize(resp, method, apply_budget=apply_budget)
 
-    def _sync_metadata_and_io(self, method: str, resp: dict[str, Any]) -> None:
+    def _sync_metadata_and_io(
+        self,
+        method: str,
+        resp: dict[str, Any],
+        *,
+        until_output: str | None = None,
+        until_output_regex: str | None = None,
+        until_output_b64: str | None = None,
+        io_drain_max_bytes: int = 8192,
+    ) -> None:
         pid = resp.get("inferior_pid")
         if isinstance(pid, int) and pid > 0:
             self.inferior_pid = pid
@@ -440,7 +474,53 @@ class GdbSession:
             protocol.METHOD_TRACE,
             protocol.METHOD_HEAP_TRACE,
         ):
-            delta = self.io.read_delta(timeout_ms=40, max_bytes=8192)
+            paused_reason = resp.get("paused_reason")
+            if not paused_reason:
+                if resp.get("alive") is False and resp.get("stop_reason") == "exited":
+                    paused_reason = "exited"
+                elif resp.get("waiting") == "stdin" or resp.get("stop_reason") == "waiting_stdin":
+                    paused_reason = "waiting_stdin"
+                elif resp.get("stop_reason") == "breakpoint":
+                    paused_reason = "breakpoint"
+                elif resp.get("stop_reason") == "signal":
+                    paused_reason = "signal"
+                elif resp.get("alive") is True:
+                    paused_reason = "stopped"
+            self.last_paused_reason = (
+                paused_reason
+                if self.inferior_state == "paused"
+                else ("exited" if self.inferior_state == "exited" else None)
+            )
+            if paused_reason is not None:
+                resp["paused_reason"] = paused_reason
+            resp["inferior_state"] = self.inferior_state
+            resp["needs_continue"] = self.inferior_state == "paused"
+
+            delta = self.io.read_delta(timeout_ms=40, max_bytes=max(8192, io_drain_max_bytes))
+            raw_drained = b""
+            if delta.get("stdout_b64"):
+                try:
+                    raw_drained = base64.b64decode(delta["stdout_b64"])
+                except Exception:
+                    raw_drained = b""
+            # Check expect patterns against the full raw drained buffer BEFORE response budgeting trims anything
+            if until_output is not None or until_output_regex is not None or until_output_b64 is not None:
+                matched_pre_budget = False
+                if until_output and until_output.encode("utf-8") in raw_drained:
+                    matched_pre_budget = True
+                if not matched_pre_budget and until_output_b64:
+                    try:
+                        b64_bytes = base64.b64decode(until_output_b64, validate=True)
+                        if b64_bytes and b64_bytes in raw_drained:
+                            matched_pre_budget = True
+                    except Exception:
+                        pass
+                if not matched_pre_budget and until_output_regex and raw_drained:
+                    m = re.search(until_output_regex.encode("utf-8"), raw_drained, re.DOTALL)
+                    if m is not None and m.end() > m.start():
+                        matched_pre_budget = True
+                resp["_expect_matched_raw"] = matched_pre_budget
+
             resp["stdout_b64"] = delta.get("stdout_b64", "")
             resp["stdout_hex"] = delta.get("stdout_hex", "")
             resp["stdout_offset"] = delta.get("stdout_offset", 0)
@@ -454,6 +534,9 @@ class GdbSession:
 
     def _finalize(self, resp: dict[str, Any], method: str, *, apply_budget: bool) -> dict[str, Any]:
         if not apply_budget:
+            return resp
+        # Keep raw memory mode encodings (`bytes_hex`, `bytes_b64`) complete and decodable (capped at 4 KiB)
+        if method == protocol.METHOD_INSPECT_MEMORY and resp.get("mode") == "raw":
             return resp
         if method == protocol.METHOD_EXEC_RAW and "output" in resp and isinstance(resp["output"], str):
             max_chars = int(resp.pop("_max_chars", 4096))

@@ -480,6 +480,48 @@ def _read_mem_bytes(addr: int, size: int) -> bytes:
     return fb.read_memory(addr, size)
 
 
+def _sanitize_symbolic_fallback_reason(exc: Exception) -> str:
+    msg = str(exc).strip()
+    if isinstance(exc, (TypeError, AttributeError)) and (
+        "NoneType" in msg or "subscriptable" in msg or "has no attribute" in msg
+    ):
+        return "stripped_libc_missing_debuginfo"
+    return msg or type(exc).__name__
+
+
+def _libc_rw_segments_and_malloc_hook() -> tuple[list[tuple[int, int]], int | None]:
+    """Return writable libc VMA ranges and runtime `__malloc_hook` address (if exported in dynsym)."""
+    from agentic_pwndbg.elf_reader import ElfFile
+
+    mappings = get_vmmap()
+    rw_segments: list[tuple[int, int]] = []
+    libc_path: str | None = None
+    libc_base: int | None = None
+    for m in mappings:
+        obj = m.get("objfile") or ""
+        name = obj.rsplit("/", 1)[-1].lower()
+        if not name.startswith(("libc.so", "libc-")):
+            continue
+        if libc_path is None:
+            libc_path = obj
+            libc_base = int(m.get("base", m["start"]))
+        perms = str(m.get("perms") or "")
+        if "r" in perms and "w" in perms:
+            rw_segments.append((int(m["start"]), int(m["end"])))
+
+    malloc_hook_addr: int | None = None
+    if libc_path and libc_base is not None:
+        clean_path = libc_path[:-10] if libc_path.endswith(" (deleted)") else libc_path
+        try:
+            elf = ElfFile.from_path(clean_path)
+            sym = elf.resolve_symbol("__malloc_hook")
+            if sym is not None:
+                malloc_hook_addr = libc_base + int(sym.value)
+        except Exception:
+            pass
+    return rw_segments, malloc_hook_addr
+
+
 def inspect_heap(
     view: str = "summary",
     address: int | None = None,
@@ -521,6 +563,7 @@ def inspect_heap(
     ptrsize = int(arch_info["ptrsize"])
     endian = str(arch_info["endian"])
     glibc_ver = _detect_glibc_version()
+    has_tcache = nosym.has_tcache_support(glibc_ver)
     detected_region = _find_heap_region()
     if heap_start is not None or heap_end is not None:
         h_start = heap_start if heap_start is not None else (detected_region[0] if detected_region else None)
@@ -536,6 +579,15 @@ def inspect_heap(
 
     # Dedicated views powered directly by symbol-free memory inspection (always work even on stripped libc!)
     if view == "tcache":
+        if not has_tcache:
+            return {
+                "supported": False,
+                "has_tcache": False,
+                "initialized": heap_region is not None,
+                "glibc_version": glibc_ver,
+                "message": f"glibc {glibc_ver} does not have tcache (introduced in glibc 2.26).",
+                "tcache": {"found": False, "has_tcache": False, "bins": [], "anomalies": []},
+            }
         if heap_region is None:
             return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
         tcache = nosym.inspect_tcache(
@@ -548,7 +600,13 @@ def inspect_heap(
             include_empty=include_empty,
             vma_starts=heap_region[2],
         )
-        return {"supported": True, "initialized": True, "glibc_version": glibc_ver, "tcache": tcache}
+        return {
+            "supported": True,
+            "has_tcache": True,
+            "initialized": True,
+            "glibc_version": glibc_ver,
+            "tcache": tcache,
+        }
 
     if view == "pointers":
         if address is None:
@@ -556,15 +614,16 @@ def inspect_heap(
         tcache = None
         chunks_list: list[dict[str, Any]] = []
         if heap_region is not None:
-            tcache = nosym.inspect_tcache(
-                _read_mem_bytes,
-                heap_region[0],
-                heap_region[1],
-                glibc_version=glibc_ver,
-                ptrsize=ptrsize,
-                endian=endian,
-                vma_starts=heap_region[2],
-            )
+            if has_tcache:
+                tcache = nosym.inspect_tcache(
+                    _read_mem_bytes,
+                    heap_region[0],
+                    heap_region[1],
+                    glibc_version=glibc_ver,
+                    ptrsize=ptrsize,
+                    endian=endian,
+                    vma_starts=heap_region[2],
+                )
             walked = nosym.walk_heap_chunks(
                 _read_mem_bytes,
                 heap_region[0],
@@ -610,9 +669,9 @@ def inspect_heap(
                 if allocator.is_initialized() and allocator.main_arena is not None:
                     pwndbg_ready = True
         except Exception as exc:
-            pwndbg_err = str(exc)
+            pwndbg_err = _sanitize_symbolic_fallback_reason(exc)
 
-    # Always prepare tcache metadata when heap exists so chunk_at/chunks get rich state labels
+    # Prepare tcache metadata when heap exists and glibc supports tcache (>= 2.26)
     tcache_meta = (
         nosym.inspect_tcache(
             _read_mem_bytes,
@@ -623,7 +682,7 @@ def inspect_heap(
             endian=endian,
             vma_starts=heap_region[2],
         )
-        if heap_region is not None
+        if heap_region is not None and has_tcache
         else None
     )
 
@@ -678,38 +737,79 @@ def inspect_heap(
             return _heap_chunks(allocator, glibc_ver, start_addr=address, limit=limit, offset=offset)
         return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
 
-    # Direct symbol-free main_arena parsing when caller explicitly passed `main_arena_addr`
+    # Direct symbol-free main_arena parsing when caller passed `main_arena_addr` OR via automatic heuristic discovery
+    walked_for_summary: dict[str, Any] | None = None
     arena_nosym: dict[str, Any] | None = None
-    if not pwndbg_ready and main_arena_addr is not None:
+    arena_mode = "main_arena_nosym"
+    arena_method: str | None = "explicit" if main_arena_addr is not None else None
+    resolved_arena_addr = main_arena_addr
+
+    if not pwndbg_ready and resolved_arena_addr is None and heap_region is not None and view in ("summary", "bins"):
+        walked_for_summary = nosym.walk_heap_chunks(
+            _read_mem_bytes,
+            heap_region[0],
+            heap_region[1],
+            limit=256,
+            offset=0,
+            ptrsize=ptrsize,
+            endian=endian,
+            tcache_info=tcache_meta,
+            vma_starts=heap_region[2],
+        )
+        top_entry = next((c for c in reversed(walked_for_summary["chunks"]) if c.get("is_top_chunk")), None)
+        top_chunk_int = int(top_entry["addr"], 16) if top_entry and top_entry.get("addr") else None
+        try:
+            rw_segs, malloc_hook_addr = _libc_rw_segments_and_malloc_hook()
+            located = nosym.locate_main_arena_nosym(
+                _read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                rw_segments=rw_segs,
+                glibc_version=glibc_ver,
+                malloc_hook_addr=malloc_hook_addr,
+                top_chunk_addr=top_chunk_int,
+                ptrsize=ptrsize,
+                endian=endian,
+            )
+            if located is not None:
+                resolved_arena_addr = int(located["main_arena_int"])
+                arena_mode = "main_arena_heuristic"
+                arena_method = str(located.get("method") or "heuristic")
+        except Exception:
+            pass
+
+    if not pwndbg_ready and resolved_arena_addr is not None:
         try:
             arena_nosym = nosym.inspect_arena_bins(
                 _read_mem_bytes,
-                main_arena_addr,
+                resolved_arena_addr,
                 glibc_version=glibc_ver,
                 ptrsize=ptrsize,
                 endian=endian,
                 bin_types=norm_bin_types if view == "bins" else None,
             )
         except Exception as exc:
-            pwndbg_err = str(exc)
+            pwndbg_err = _sanitize_symbolic_fallback_reason(exc)
 
     if view == "summary":
         if pwndbg_ready:
             try:
                 res = _heap_summary(allocator, glibc_ver)
                 res["mode"] = "symbolic"
+                res["has_tcache"] = has_tcache
                 if tcache_meta and tcache_meta.get("anomalies"):
                     res["tcache_anomalies"] = tcache_meta["anomalies"]
                 return res
             except Exception as exc:
-                pwndbg_err = str(exc)
+                pwndbg_err = _sanitize_symbolic_fallback_reason(exc)
         if heap_region is None and arena_nosym is None:
             return {
                 "supported": True,
+                "has_tcache": has_tcache,
                 "initialized": False,
                 "message": "Heap allocator is not yet initialized (no [heap] mapping observed).",
             }
-        walked = (
+        walked = walked_for_summary or (
             nosym.walk_heap_chunks(
                 _read_mem_bytes,
                 heap_region[0],
@@ -725,15 +825,16 @@ def inspect_heap(
             else {"chunks": [], "total_scanned": 0}
         )
         top = next((c for c in reversed(walked["chunks"]) if c.get("is_top_chunk")), None)
-        non_empty = {
-            "tcache": tcache_meta.get("non_empty_count", 0) if tcache_meta else 0,
-        }
+        non_empty: dict[str, int] = {}
+        if has_tcache:
+            non_empty["tcache"] = tcache_meta.get("non_empty_count", 0) if tcache_meta else 0
         if arena_nosym is not None:
             non_empty.update(arena_nosym.get("non_empty_bins", {}))
             out_sum: dict[str, Any] = {
                 "supported": True,
+                "has_tcache": has_tcache,
                 "initialized": True,
-                "mode": "main_arena_nosym",
+                "mode": arena_mode,
                 "glibc_version": glibc_ver,
                 "main_arena": arena_nosym.get("main_arena"),
                 "heap_start": hex(heap_region[0]) if heap_region else None,
@@ -743,12 +844,15 @@ def inspect_heap(
                 "non_empty_bins": non_empty,
                 "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             }
+            if arena_method:
+                out_sum["main_arena_method"] = arena_method
             if walked.get("effective_heap_start"):
                 out_sum["effective_heap_start"] = walked["effective_heap_start"]
             return out_sum
 
         out_sum = {
             "supported": True,
+            "has_tcache": has_tcache,
             "initialized": True,
             "mode": "heuristic_nosym",
             "glibc_version": glibc_ver,
@@ -759,8 +863,8 @@ def inspect_heap(
             "non_empty_bins": non_empty,
             "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             "hint": (
-                "libc debug symbols unavailable (stripped); returned heuristic tcache/chunks summary. "
-                "Pass `main_arena_addr` or `symbol_files` for arena fast/unsorted/small/large bins."
+                "libc debug symbols unavailable (stripped) and main_arena could not be located heuristically. "
+                "Pass `main_arena_addr` or `symbol_files` to inspect arena fast/unsorted/small/large bins."
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
         }
@@ -775,34 +879,60 @@ def inspect_heap(
             try:
                 res = _heap_bins(allocator, glibc_ver, bin_types=req_list)
                 res["mode"] = "symbolic"
+                res["has_tcache"] = has_tcache
+                if not has_tcache:
+                    res.get("bins", {}).pop("tcache", None)
                 if tcache_meta and tcache_meta.get("anomalies"):
                     res["tcache_anomalies"] = tcache_meta["anomalies"]
                 return res
             except Exception as exc:
-                pwndbg_err = str(exc)
+                pwndbg_err = _sanitize_symbolic_fallback_reason(exc)
         if arena_nosym is not None:
             bins_combined: dict[str, Any] = {}
-            if "tcache" in req_types:
+            if has_tcache and "tcache" in req_types:
                 bins_combined["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
             for k, v in (arena_nosym.get("bins") or {}).items():
                 if k in req_types:
                     bins_combined[k] = v
-            return {
+            out_arena: dict[str, Any] = {
                 "supported": True,
+                "has_tcache": has_tcache,
                 "initialized": True,
-                "mode": "main_arena_nosym",
+                "mode": arena_mode,
                 "glibc_version": glibc_ver,
                 "main_arena": arena_nosym.get("main_arena"),
                 "bins": bins_combined,
                 "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             }
-        # Partial fallback: still return tcache bins without failing!
+            if arena_method:
+                out_arena["main_arena_method"] = arena_method
+            return out_arena
+
+        if not has_tcache:
+            unavailable = [name for name in req_list if name != "tcache"]
+            return {
+                "supported": False,
+                "has_tcache": False,
+                "initialized": heap_region is not None,
+                "mode": "heuristic_nosym",
+                "glibc_version": glibc_ver,
+                "reason": pwndbg_err or "stripped_libc_missing_debuginfo",
+                "bins": {},
+                "unavailable_bin_types": unavailable,
+                "hint": (
+                    f"glibc {glibc_ver} has no tcache and main_arena could not be located on stripped libc. "
+                    "Pass `main_arena_addr` (e.g. via `debug_start` or `inspect_heap`) or matching `.debug` `symbol_files`."
+                ),
+            }
+
+        # Partial fallback for glibc >= 2.26: still return tcache bins without failing!
         partial_bins: dict[str, Any] = {}
         if "tcache" in req_types:
             partial_bins["tcache"] = tcache_meta.get("bins", []) if tcache_meta else []
         unavailable = [name for name in req_list if name != "tcache"]
         out_partial: dict[str, Any] = {
             "supported": True,
+            "has_tcache": True,
             "initialized": heap_region is not None,
             "mode": "heuristic_nosym",
             "partial": True,
@@ -810,7 +940,7 @@ def inspect_heap(
             "bins": partial_bins,
             "tcache_anomalies": tcache_meta.get("anomalies", []) if tcache_meta else [],
             "hint": (
-                "libc is stripped so main_arena bins (fast/unsorted/small/large) could not be resolved; "
+                "libc is stripped and main_arena bins (fast/unsorted/small/large) could not be resolved; "
                 "returning heuristic tcache bins. Pass `main_arena_addr` or `symbol_files` to inspect arena bins."
             ),
             **({"symbolic_fallback_reason": pwndbg_err} if pwndbg_err else {}),
@@ -1109,14 +1239,34 @@ def get_libc_info() -> dict[str, Any]:
     else:
         symbol_resolution = "elf+gdb_fallback"
 
-    return {
+    ld_path: str | None = None
+    ld_build_id: str | None = None
+    for m in mappings:
+        obj = m.get("objfile") or ""
+        name = obj.rsplit("/", 1)[-1]
+        if name.startswith(("ld-linux", "ld-")):
+            ld_path = obj
+            clean_ld = obj[:-10] if obj.endswith(" (deleted)") else obj
+            try:
+                ld_build_id = ElfFile.from_path(clean_ld).build_id
+            except Exception:
+                pass
+            break
+
+    out_libc: dict[str, Any] = {
         "loaded": libc_base is not None,
         "path": libc_path,
+        "build_id": elf.build_id if elf is not None else None,
         "version": version,
         "base": hex(libc_base) if libc_base is not None else None,
         "symbol_resolution": symbol_resolution,
         "symbols": symbols,
     }
+    if ld_path:
+        out_libc["ld_path"] = ld_path
+    if ld_build_id:
+        out_libc["ld_build_id"] = ld_build_id
+    return out_libc
 
 
 def detect_stdin_block_hint() -> str | None:

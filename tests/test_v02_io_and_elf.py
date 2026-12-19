@@ -427,8 +427,22 @@ def test_list_available_libcs_bounds_depth_and_ignores_directory_symlinks(tmp_pa
     monkeypatch.setattr(elf_inspect, "_run_tool", run_tool)
 
     assert list_available_libcs([str(root), str(root), str(root / "missing"), str(loop)]) == [
-        {"dir": str(named), "libc": str(named / "libc.so.6"), "ld": str(loader), "version": "2.31"},
-        {"dir": str(unnamed), "libc": str(unnamed / "libc.so.6"), "ld": None, "version": "2.38"},
+        {
+            "dir": str(named),
+            "libc": str(named / "libc.so.6"),
+            "ld": str(loader),
+            "version": "2.31",
+            "build_id": None,
+            "debug_symbols": None,
+        },
+        {
+            "dir": str(unnamed),
+            "libc": str(unnamed / "libc.so.6"),
+            "ld": None,
+            "version": "2.38",
+            "build_id": None,
+            "debug_symbols": None,
+        },
     ]
 
 

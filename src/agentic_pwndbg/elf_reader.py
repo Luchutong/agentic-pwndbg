@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import struct
 from dataclasses import dataclass, field
+from itertools import chain
 from pathlib import Path
 from typing import Any
 
@@ -24,12 +25,17 @@ ET_EXEC = 2
 ET_DYN = 3
 
 PT_LOAD = 1
+PT_NOTE = 4
 PF_X = 0x1
 PF_W = 0x2
 PF_R = 0x4
 
 SHT_SYMTAB = 2
+SHT_NOTE = 7
+SHT_NOBITS = 8
 SHT_DYNSYM = 11
+
+NT_GNU_BUILD_ID = 3
 
 SHN_UNDEF = 0
 SHN_ABS = 0xFFF1
@@ -202,6 +208,39 @@ class ElfFile:
     def is_executable(self) -> bool:
         return self.e_type in (ET_EXEC, ET_DYN)
 
+    @property
+    def build_id(self) -> str | None:
+        """Return the GNU Build-ID from a program or section note."""
+        notes = chain(
+            ((seg.offset, seg.filesz) for seg in self.segments if seg.type == PT_NOTE),
+            (
+                (sec.offset, sec.size)
+                for sec in self.sections
+                if sec.type == SHT_NOTE and sec.name == ".note.gnu.build-id"
+            ),
+        )
+        header = struct.Struct("<III" if self.endian == "little" else ">III")
+        for offset, size in notes:
+            end = offset + size
+            if end > len(self.raw):
+                continue
+            while offset + header.size <= end:
+                namesz, descsz, note_type = header.unpack_from(self.raw, offset)
+                name_start = offset + header.size
+                desc_start = name_start + ((namesz + 3) & ~3)
+                desc_end = desc_start + descsz
+                if desc_end > end:
+                    break
+                if (
+                    note_type == NT_GNU_BUILD_ID
+                    and namesz == 4
+                    and descsz
+                    and self.raw[name_start : name_start + namesz] == b"GNU\x00"
+                ):
+                    return self.raw[desc_start:desc_end].hex()
+                offset = desc_start + ((descsz + 3) & ~3)
+        return None
+
     def exec_segments(self) -> list[ExecSegment]:
         out: list[ExecSegment] = []
         for seg in self.segments:
@@ -350,6 +389,14 @@ class ElfFile:
         if any(abs(b - first) > 0x1000 for b in biases[1:]):
             return None
         return first
+
+
+def extract_build_id(path: str | Path) -> str | None:
+    """Read a local ELF's GNU Build-ID, if available."""
+    try:
+        return ElfFile.from_path(path).build_id
+    except (OSError, ValueError, RuntimeError):
+        return None
 
 
 def _parse_program_headers(

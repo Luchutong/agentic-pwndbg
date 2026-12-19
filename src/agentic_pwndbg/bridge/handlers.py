@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import fnmatch
 import os
 import re
@@ -43,6 +44,12 @@ class BridgeState:
         self.target_binary: str | None = None
         self.launched_via_loader: bool = False
         self.symbol_files_loaded: set[str] = set()
+        self.user_symbol_files: list[str] = []
+        self.libc_debuginfo_path: str | None = None
+        self.libc_debuginfo_build_id: str | None = None
+        self.libc_debuginfo_loaded_base: int | None = None
+        self.main_arena_addr_expr: str | None = None
+        self.discovered_main_arena: tuple[int, int] | None = None  # (libc_base, main_arena_addr)
         self.heap_snapshots: dict[str, dict[str, Any]] = {}
         self.heap_snap_seq: int = 0
         self.exec_detected: bool = False
@@ -330,6 +337,9 @@ class BridgeDispatcher:
         binary = params.get("binary")
         target_binary = params.get("target_binary")
         symbol_files = params.get("symbol_files") or []
+        libc_debuginfo_path = params.get("libc_debuginfo_path")
+        libc_debuginfo_build_id = params.get("libc_debuginfo_build_id")
+        main_arena_addr = params.get("main_arena_addr")
         args = params.get("args") or []
         env = params.get("env") or {}
         cwd = params.get("cwd")
@@ -349,6 +359,16 @@ class BridgeDispatcher:
             binary and re.match(r"^ld-(?:linux.*|\d+\.\d+).*\.so", os.path.basename(str(binary)))
         )
         self.state.symbol_files_loaded.clear()
+        self.state.user_symbol_files = [str(sf) for sf in symbol_files]
+        self.state.libc_debuginfo_path = (
+            os.path.realpath(str(libc_debuginfo_path)) if libc_debuginfo_path else None
+        )
+        self.state.libc_debuginfo_build_id = (
+            str(libc_debuginfo_build_id).lower() if libc_debuginfo_build_id else None
+        )
+        self.state.libc_debuginfo_loaded_base = None
+        self.state.main_arena_addr_expr = str(main_arena_addr) if main_arena_addr is not None else None
+        self.state.discovered_main_arena = None
         self.state.heap_snapshots.clear()
         self.state.exec_detected = False
 
@@ -472,6 +492,41 @@ class BridgeDispatcher:
         except Exception:
             pass
 
+    def _maybe_load_libc_debuginfo(self, mappings: list[dict[str, Any]]) -> None:
+        """Auto-load matched `.debug` symbols for the loaded libc once mapped and Build-ID verified."""
+        dbg = self.state.libc_debuginfo_path
+        if not dbg or not os.path.isfile(dbg):
+            return
+        libc_base: int | None = None
+        libc_obj: str | None = None
+        for m in mappings:
+            obj = m.get("objfile") or ""
+            base_name = os.path.basename(obj).lower()
+            if base_name.startswith("libc.so") or base_name.startswith("libc-"):
+                libc_base = int(m["base"])
+                libc_obj = obj
+                break
+        if libc_base is None or self.state.libc_debuginfo_loaded_base == libc_base:
+            return
+        # Always verify Build-ID against the actually mapped libc before attaching `.debug` symbols
+        if self.state.libc_debuginfo_build_id and libc_obj:
+            try:
+                from agentic_pwndbg.elf_reader import extract_build_id
+
+                clean_obj = libc_obj[:-10] if libc_obj.endswith(" (deleted)") else libc_obj
+                mapped_bid = extract_build_id(clean_obj)
+                if mapped_bid != self.state.libc_debuginfo_build_id:
+                    return
+            except Exception:
+                return
+        try:
+            gdb_dbg = dbg.replace("\\", "\\\\").replace(" ", "\\ ")
+            gdb.execute(f"add-symbol-file {gdb_dbg} -o {hex(libc_base)}", to_string=True)
+            self.state.libc_debuginfo_loaded_base = libc_base
+            self.state.symbol_files_loaded.add(dbg)
+        except Exception:
+            pass
+
     def _get_bases(self, mappings: list[dict[str, Any]] | None = None) -> dict[str, int]:
         return pwn.get_bases(mappings, target_binary=self.state.target_binary)
 
@@ -508,6 +563,7 @@ class BridgeDispatcher:
         try:
             mappings = pwn.get_vmmap()
             self._maybe_load_target_symbols(mappings)
+            self._maybe_load_libc_debuginfo(mappings)
             bases = self._get_bases(mappings)
         except Exception as exc:
             mappings = []
@@ -534,14 +590,32 @@ class BridgeDispatcher:
 
         # Detect stdin wait early so we can emit an ultra-compact snapshot when waiting for input
         stdin_hint: str | None = None
-        if stop_info.get("stop_reason") == "signal" and stop_info.get("signal") == "SIGINT":
+        if stop_info.get("stop_reason") == "waiting_stdin":
+            stdin_hint = "inferior_waiting_for_stdin"
+            out["waiting"] = "stdin"
+            out["paused_reason"] = "waiting_stdin"
+            out["needs_continue"] = True
+        elif stop_info.get("stop_reason") == "signal" and stop_info.get("signal") == "SIGINT":
             try:
                 stdin_hint = pwn.detect_stdin_block_hint()
                 if stdin_hint:
                     out["hint"] = stdin_hint
                     out["waiting"] = "stdin"
+                    out["paused_reason"] = "waiting_stdin"
+                    out["waiting_mechanism"] = "sigint_fallback"
+                    out["needs_continue"] = True
             except Exception:
                 pass
+
+        if "paused_reason" not in out:
+            sr = out.get("stop_reason")
+            if sr == "breakpoint":
+                out["paused_reason"] = "breakpoint"
+            elif sr == "signal":
+                out["paused_reason"] = "signal"
+            else:
+                out["paused_reason"] = "stopped"
+            out["needs_continue"] = True
 
         if stdin_hint and not verbose_on_wait and not include:
             if warnings:
@@ -624,6 +698,15 @@ class BridgeDispatcher:
         self.state.exit_code = None
         self.state.exec_detected = False
         self.state.symbol_files_loaded.clear()
+        self.state.libc_debuginfo_loaded_base = None
+        self.state.discovered_main_arena = None
+        for sf in self.state.user_symbol_files:
+            try:
+                gdb_sf = str(sf).replace("\\", "\\\\").replace(" ", "\\ ")
+                gdb.execute(f"add-symbol-file {gdb_sf}", to_string=True)
+                self.state.symbol_files_loaded.add(os.path.realpath(str(sf)))
+            except Exception:
+                pass
         self.state.last_stop_event = {"stop_reason": "running"}
         self.state.stop_event.clear()
 
@@ -634,6 +717,27 @@ class BridgeDispatcher:
                 "stop_reason": "ready",
                 "breakpoints": self._list_breakpoints(),
             }
+
+        if start_action == "until_stdin":
+            res = self.handle_run(
+                {
+                    "action": "run",
+                    "until_stdin": True,
+                    "profile": profile,
+                    "full_regs": True,
+                }
+            )
+            if isinstance(res, AsyncWaitToken):
+                orig_fn = res.finalize_fn
+
+                def _finish_restarted() -> dict[str, Any]:
+                    snap = orig_fn()
+                    snap["restarted"] = True
+                    return snap
+
+                return AsyncWaitToken(_finish_restarted)
+            res["restarted"] = True
+            return res
 
         cmd = start_action if start_action in ("run", "start", "starti") else "run"
         gdb.execute(cmd, to_string=True)
@@ -647,6 +751,55 @@ class BridgeDispatcher:
             return _finish()
         return AsyncWaitToken(_finish)
 
+    def _install_stdin_syscall_catchpoint(self) -> int | None:
+        """Install a temporary GDB `catch syscall read` filtered to fd==0 entry (zero SIGINT)."""
+        try:
+            arch_info = fb.get_arch_info()
+            arch_name = str(arch_info.get("arch") or "").lower()
+            ptrsize = int(arch_info.get("ptrsize") or 8)
+            if "aarch64" in arch_name or "arm64" in arch_name:
+                # On AArch64, x0 holds fd on entry AND return value on exit (0 on EOF), so a bare
+                # `catch syscall read` condition `$x0 == 0` would false-trigger on non-stdin EOF.
+                # Prefer a function-entry breakpoint on `__libc_read`/`read` (only fires on entry!).
+                before_ids = {bp.number for bp in (gdb.breakpoints() or ())}
+                for sym in ("__libc_read", "read"):
+                    try:
+                        gdb.execute(f"break {sym} if $x0 == 0", to_string=True)
+                        after_bps = gdb.breakpoints() or ()
+                        new_bp = next((bp for bp in after_bps if bp.number not in before_ids), None)
+                        if new_bp is not None:
+                            return int(new_bp.number)
+                    except Exception:
+                        continue
+                return None
+
+            before_ids = {bp.number for bp in (gdb.breakpoints() or ())}
+            gdb.execute("catch syscall read", to_string=True)
+            after_bps = gdb.breakpoints() or ()
+            new_bp = next((bp for bp in after_bps if bp.number not in before_ids), None)
+            if new_bp is None:
+                return None
+            if ptrsize == 4 and ("i386" in arch_name or "x86" in arch_name):
+                cond = "($ebx == 0 && (int)$eax == -38)"
+            else:
+                cond = "($rdi == 0 && (long)$rax == -38)"
+            try:
+                new_bp.condition = cond
+            except Exception:
+                gdb.execute(f"condition {new_bp.number} {cond}", to_string=True)
+            return int(new_bp.number)
+        except Exception:
+            return None
+
+    @staticmethod
+    def _delete_breakpoint_quiet(bp_id: int | None) -> None:
+        if bp_id is None:
+            return
+        try:
+            gdb.execute(f"delete breakpoints {int(bp_id)}", to_string=True)
+        except Exception:
+            pass
+
     def handle_run(self, params: dict[str, Any]) -> dict[str, Any] | AsyncWaitToken:
         action = str(params.get("action") or "continue")
         if action == "restart":
@@ -656,6 +809,10 @@ class BridgeDispatcher:
                     "profile": params.get("profile") or "standard",
                 }
             )
+        until_stdin = bool(params.get("until_stdin", False))
+        if action == "continue_until_stdin":
+            action = "continue"
+            until_stdin = True
         until = params.get("until") or params.get("until_pc")
         count = max(1, int(params.get("count") or 1))
         profile = str(params.get("profile") or "standard")
@@ -667,70 +824,96 @@ class BridgeDispatcher:
         self.state.last_stop_event = {"stop_reason": "running"}
         self.state.stop_event.clear()
 
+        stdin_catch_bp_id: int | None = None
+        if until_stdin:
+            stdin_catch_bp_id = self._install_stdin_syscall_catchpoint()
+
         # Optional temporary breakpoint before continuing/running
         if until is not None:
-            bp_loc = self._format_location_for_gdb(until)
-            gdb.execute(f"tbreak {bp_loc}", to_string=True)
+            try:
+                bp_loc = self._format_location_for_gdb(until)
+                gdb.execute(f"tbreak {bp_loc}", to_string=True)
+            except Exception:
+                self._delete_breakpoint_quiet(stdin_catch_bp_id)
+                raise
 
-        if action == "run":
-            if fb.is_process_alive():
-                try:
-                    gdb.execute("kill", to_string=True)
-                except Exception:
-                    pass
-                self.state.stop_event.clear()
-            self.state.delta.reset()
-            self.state.exit_code = None
-            self.state.exec_detected = False
-            gdb.execute("run", to_string=True)
-        elif action == "start":
-            if fb.is_process_alive():
-                try:
-                    gdb.execute("kill", to_string=True)
-                except Exception:
-                    pass
-                self.state.stop_event.clear()
-            self.state.delta.reset()
-            self.state.exit_code = None
-            gdb.execute("start", to_string=True)
-        elif action == "starti":
-            if fb.is_process_alive():
-                try:
-                    gdb.execute("kill", to_string=True)
-                except Exception:
-                    pass
-                self.state.stop_event.clear()
-            self.state.delta.reset()
-            self.state.exit_code = None
-            gdb.execute("starti", to_string=True)
-        elif action == "continue":
-            if not fb.is_process_alive():
+        try:
+            if action == "run":
+                if fb.is_process_alive():
+                    try:
+                        gdb.execute("kill", to_string=True)
+                    except Exception:
+                        pass
+                    self.state.stop_event.clear()
                 self.state.delta.reset()
+                self.state.exit_code = None
+                self.state.exec_detected = False
                 gdb.execute("run", to_string=True)
+            elif action == "start":
+                if fb.is_process_alive():
+                    try:
+                        gdb.execute("kill", to_string=True)
+                    except Exception:
+                        pass
+                    self.state.stop_event.clear()
+                self.state.delta.reset()
+                self.state.exit_code = None
+                gdb.execute("start", to_string=True)
+            elif action == "starti":
+                if fb.is_process_alive():
+                    try:
+                        gdb.execute("kill", to_string=True)
+                    except Exception:
+                        pass
+                    self.state.stop_event.clear()
+                self.state.delta.reset()
+                self.state.exit_code = None
+                gdb.execute("starti", to_string=True)
+            elif action == "continue":
+                if not fb.is_process_alive():
+                    self.state.delta.reset()
+                    gdb.execute("run", to_string=True)
+                else:
+                    gdb.execute("continue", to_string=True)
+            elif action == "step_in":
+                gdb.execute(f"step {count}" if count > 1 else "step", to_string=True)
+            elif action == "step_over":
+                gdb.execute(f"next {count}" if count > 1 else "next", to_string=True)
+            elif action == "stepi":
+                gdb.execute(f"stepi {count}" if count > 1 else "stepi", to_string=True)
+            elif action == "nexti":
+                gdb.execute(f"nexti {count}" if count > 1 else "nexti", to_string=True)
+            elif action == "finish":
+                gdb.execute("finish", to_string=True)
+            elif action in ("nextcall", "nextret", "nextsyscall"):
+                if not pwn.HAS_PWNDBG:
+                    raise ValueError(f"Action '{action}' requires pwndbg")
+                gdb.execute(action, to_string=True)
+            elif action == "reverse_continue":
+                gdb.execute("reverse-continue", to_string=True)
+            elif action == "reverse_step":
+                gdb.execute("reverse-step", to_string=True)
             else:
-                gdb.execute("continue", to_string=True)
-        elif action == "step_in":
-            gdb.execute(f"step {count}" if count > 1 else "step", to_string=True)
-        elif action == "step_over":
-            gdb.execute(f"next {count}" if count > 1 else "next", to_string=True)
-        elif action == "stepi":
-            gdb.execute(f"stepi {count}" if count > 1 else "stepi", to_string=True)
-        elif action == "nexti":
-            gdb.execute(f"nexti {count}" if count > 1 else "nexti", to_string=True)
-        elif action == "finish":
-            gdb.execute("finish", to_string=True)
-        elif action in ("nextcall", "nextret", "nextsyscall"):
-            if not pwn.HAS_PWNDBG:
-                raise ValueError(f"Action '{action}' requires pwndbg")
-            gdb.execute(action, to_string=True)
-        elif action == "reverse_continue":
-            gdb.execute("reverse-continue", to_string=True)
-        elif action == "reverse_step":
-            gdb.execute("reverse-step", to_string=True)
-        else:
-            raise ValueError(f"Unsupported run action: {action!r}")
+                raise ValueError(f"Unsupported run action: {action!r}")
+        except Exception:
+            self._delete_breakpoint_quiet(stdin_catch_bp_id)
+            raise
 
         def _finish() -> dict[str, Any]:
+            try:
+                if stdin_catch_bp_id is not None:
+                    bp_ids = list(self.state.last_stop_event.get("bp_ids") or [])
+                    if stdin_catch_bp_id in bp_ids:
+                        remaining_bps = [b for b in bp_ids if b != stdin_catch_bp_id]
+                        if remaining_bps:
+                            self.state.last_stop_event["bp_ids"] = remaining_bps
+                        else:
+                            self.state.last_stop_event = {
+                                "stop_reason": "waiting_stdin",
+                                "waiting_mechanism": "syscall_entry",
+                            }
+            finally:
+                self._delete_breakpoint_quiet(stdin_catch_bp_id)
             return self._build_snapshot(
                 profile=profile,
                 full_regs=full_regs,
@@ -1482,6 +1665,26 @@ class BridgeDispatcher:
                     }
                 )
             return {"mode": "hexdump", "address": hex(addr), "size": len(raw), "lines": lines}
+        if mode == "raw":
+            size = max(1, min(int(params.get("size") or 64), 4096))
+            raw = fb.read_memory(addr, size)
+            arch_info = fb.get_arch_info()
+            word_size = int(arch_info.get("ptrsize") or 8)
+            endian = str(arch_info.get("endian") or "little")
+            words_hex = [
+                hex(int.from_bytes(raw[off : off + word_size], endian))
+                for off in range(0, len(raw) - (len(raw) % word_size), word_size)
+            ]
+            return {
+                "mode": "raw",
+                "address": hex(addr),
+                "size": len(raw),
+                "word_size": word_size,
+                "endian": endian,
+                "bytes_hex": raw.hex(),
+                "bytes_b64": base64.b64encode(raw).decode("ascii"),
+                "words_hex": words_hex,
+            }
         if mode == "disasm":
             count = max(1, min(int(params.get("count") or 12), 100))
             return {
@@ -1576,15 +1779,33 @@ class BridgeDispatcher:
         mappings = pwn.get_vmmap()
         bases = self._get_bases(mappings)
 
+        self._maybe_load_libc_debuginfo(mappings)
+
         addr_expr = params.get("address")
         addr: int | None = None
         if addr_expr is not None:
             addr = resolve_address(addr_expr, bases, _gdb_eval_int)
 
+        libc_base = bases.get("libc")
         main_arena_expr = params.get("main_arena_addr")
         main_arena_addr: int | None = None
         if main_arena_expr is not None:
             main_arena_addr = resolve_address(main_arena_expr, bases, _gdb_eval_int)
+            # Persist caller-supplied main_arena_addr for subsequent inspect_heap calls
+            self.state.main_arena_addr_expr = str(main_arena_expr)
+            if libc_base is not None:
+                self.state.discovered_main_arena = (libc_base, main_arena_addr)
+        elif self.state.main_arena_addr_expr is not None:
+            try:
+                main_arena_addr = resolve_address(self.state.main_arena_addr_expr, bases, _gdb_eval_int)
+            except Exception:
+                main_arena_addr = None
+        elif (
+            self.state.discovered_main_arena is not None
+            and libc_base is not None
+            and self.state.discovered_main_arena[0] == libc_base
+        ):
+            main_arena_addr = self.state.discovered_main_arena[1]
 
         heap_start_val = (
             resolve_address(params["heap_start"], bases, _gdb_eval_int)
@@ -1642,6 +1863,12 @@ class BridgeDispatcher:
             stride=int(params["stride"]) if params.get("stride") is not None else None,
             field_offset=int(params.get("field_offset") or 0),
         )
+
+        if libc_base is not None and isinstance(res.get("main_arena"), str):
+            try:
+                self.state.discovered_main_arena = (libc_base, int(res["main_arena"], 16))
+            except Exception:
+                pass
 
         if params.get("save_snapshot") and res.get("initialized", True) and not res.get("error"):
             snap_chunks = res.get("chunks") if view == "chunks" else pwn.inspect_heap(view="chunks", limit=512).get("chunks", [])
