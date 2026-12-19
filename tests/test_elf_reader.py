@@ -24,6 +24,7 @@ def test_gadget_blob_elf_metadata_and_symbols() -> None:
     assert elf.endian == "little"
     assert elf.bits == 64
     assert elf.is_pie is False
+    assert elf.image_base() == 0x400000
 
     ranges = elf.exec_ranges()
     assert any(start <= 0x401001 < end for start, end in ranges)

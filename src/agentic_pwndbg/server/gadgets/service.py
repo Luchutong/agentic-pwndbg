@@ -51,7 +51,9 @@ def find_gadgets(
         path=path,
         warnings=warnings,
     )
-    warnings.extend(module_info.warnings)
+    for warning in module_info.warnings:
+        if warning not in warnings:
+            warnings.append(warning)
 
     gadgets, cache_meta = cache.load_or_build(
         module_info.elf,
@@ -65,9 +67,10 @@ def find_gadgets(
     rows: list[dict[str, Any]] = result["rows"]
     stats: dict[str, int] = result["stats"]
 
-    if verify and session is not None and module_info.base is not None and rows:
+    address_available = resolver.module_address(module_info, 0) is not None
+    if verify and session is not None and address_available and rows:
         _verify_rows(session, module_info, rows, stats, warnings)
-    elif verify and session is not None and module_info.base is None:
+    elif verify and session is not None and not address_available:
         warnings.append("verify_skipped: module base address unavailable in the current session")
 
     out: dict[str, Any] = {
@@ -101,16 +104,18 @@ def _verify_rows(
     stats: dict[str, int],
     warnings: list[str],
 ) -> None:
-    base = int(module_info.base or 0)
     reads: list[dict[str, Any]] = []
     for row in rows:
         try:
             off = int(str(row["offset"]), 16)
             size = len(bytes.fromhex(str(row["bytes"])))
+            addr = resolver.module_address(module_info, off)
         except (KeyError, ValueError):
+            addr = None
+        if addr is None:
             reads.append({"addr": "0x0", "size": 0})
             continue
-        reads.append({"addr": hex(base + off), "size": size})
+        reads.append({"addr": hex(addr), "size": size})
     try:
         resp = session.call(
             protocol.METHOD_READ_MEMORY_BATCH,

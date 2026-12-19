@@ -989,3 +989,93 @@ def test_no_branches_excludes_intermediate_prefixed_call() -> None:
     assert res["total_matched"] == 0
     assert res["stats"]["excluded_branch"] >= 1
     assert "branch=" in res["hint"]
+
+
+def test_non_pie_et_exec_base_bias_no_warning_and_dedupe() -> None:
+    from agentic_pwndbg import protocol
+    from agentic_pwndbg.server.gadgets import resolver
+
+    fixture = FIXTURE_ELF.resolve()
+    mappings = [
+        {"start": 0x400000, "end": 0x401000, "offset": 0, "perms": "r--p"},
+        {"start": 0x401000, "end": 0x402000, "offset": 0x1000, "perms": "r-xp"},
+    ]
+    modules_resp = {
+        "target_binary": str(fixture),
+        "bases": {"pie": hex(0x400000)},
+        "modules": [
+            {"path": str(fixture), "base": 0x400000, "mappings": mappings},
+        ],
+    }
+
+    class _FakeSession:
+        def __init__(self, resp: dict[str, Any]) -> None:
+            self._resp = resp
+
+        def call(self, method: str, params: dict[str, Any] | None = None, **kwargs: Any) -> Any:
+            assert method == protocol.METHOD_GET_MODULES
+            return self._resp
+
+    class _FakeSessionManager:
+        def __init__(self, session: _FakeSession) -> None:
+            self._session = session
+
+        def get_session(self, session_id: str) -> _FakeSession:
+            assert session_id == "sess"
+            return self._session
+
+    warnings: list[str] = []
+    info = resolver.resolve_module(
+        session=_FakeSession(modules_resp), module="pie", path=None, warnings=warnings
+    )
+    assert info.source == "session"
+    assert info.base == 0x400000  # module/image base reported for ET_EXEC
+    assert info.bias == 0  # load bias is 0: offsets are absolute vaddrs
+    assert warnings == []  # no misleading "load bias differs" warning
+    d = info.to_dict()
+    assert d["base"] == "0x400000"
+    assert d["load_bias"] == "0x0"
+    assert d["exec_ranges"][0][0] == "0x401000"
+    assert resolver.module_address(info, 0x401001) == 0x401001
+    assert info.addr_for(0x401001) == 0x401001
+
+    # Gadget rows keep offset == ELF vaddr and addr == runtime address (no double base).
+    row = query._format_row(
+        {"asm": "pop rdi ; ret", "bytes": "5fc3", "tags": ["ret"], "offsets": [0x401001]},
+        0x401001,
+        info,
+        detailed=False,
+        unique=True,
+    )
+    assert row["id"] == "pie+0x401001"
+    assert row["offset"] == "0x401001"
+    assert row["addr"] == "0x401001"
+
+    # Service-level warnings are deduplicated: a resolver warning appears exactly once.
+    deleted_resp = {
+        "target_binary": str(fixture),
+        "bases": {"pie": hex(0x400000)},
+        "modules": [
+            {
+                "path": str(fixture) + " (deleted)",
+                "base": 0x400000,
+                "mappings": mappings,
+            }
+        ],
+    }
+    result = find_gadgets(
+        _FakeSessionManager(_FakeSession(deleted_resp)),
+        session_id="sess",
+        module="pie",
+        preset="pop_rdi",
+        verify=False,
+        limit=1,
+    )
+    assert result["ok"] is True
+    assert result["module"]["base"] == "0x400000"
+    assert result["module"]["load_bias"] == "0x0"
+    warnings_out = result.get("warnings", [])
+    deleted_warnings = [w for w in warnings_out if "(deleted)" in w]
+    assert len(deleted_warnings) == 1
+    assert not any("load bias" in w for w in warnings_out)
+    assert result["gadgets"][0]["addr"] == result["gadgets"][0]["offset"]

@@ -81,9 +81,16 @@ class ModuleResolution:
     source: str  # "session" | "file"
     elf: ElfFile
     warnings: list[str] = field(default_factory=list)
+    # Address computation uses `addr = bias + offset`. For PIE/DYN modules bias
+    # equals `base`; for non-PIE ET_EXEC offsets are absolute ELF vaddrs (bias 0)
+    # while `base` still reports the module's runtime image base (e.g. 0x400000).
+    bias: int | None = None
+
+    def addr_for(self, offset: int) -> int | None:
+        return module_address(self, offset)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "module": self.name,
             "path": self.path,
             "base": hex(self.base) if self.base is not None else None,
@@ -93,6 +100,63 @@ class ModuleResolution:
             "exec_ranges": [[hex(a), hex(b)] for a, b in self.exec_ranges],
             "source": self.source,
         }
+        if self.base is not None and self.bias is not None and self.bias != self.base:
+            out["load_bias"] = hex(self.bias)
+        return out
+
+
+def module_address(module: Any, offset: int) -> int | None:
+    """Runtime address for an ELF-vaddr `offset` (supports lightweight test doubles)."""
+    bias = getattr(module, "bias", None)
+    if bias is not None:
+        return int(bias) + offset
+    base = getattr(module, "base", None)
+    if base is not None:
+        return int(base) + offset
+    return None
+
+
+def _compute_runtime_bases(
+    elf: ElfFile,
+    mappings: list[dict[str, Any]],
+    record_base: int | None,
+    warnings: list[str],
+) -> tuple[int | None, int | None]:
+    """Return `(module_base, load_bias)` for a mapped ELF.
+
+    - PIE/DYN: module_base == load_bias (mapping base).
+    - ET_EXEC: offsets are absolute vaddrs, so load_bias is 0 and module_base
+      reports the ELF image base (e.g. 0x400000), matching session `bases["pie"]`.
+    """
+    load_bias = elf.load_bias_from_mappings(mappings)
+    if elf.is_pie:
+        bias = load_bias if load_bias is not None else record_base
+        if (
+            load_bias is not None
+            and record_base is not None
+            and abs(load_bias - record_base) > 0x1000
+        ):
+            warnings.append(
+                f"ELF-derived load bias {hex(load_bias)} differs from session module base "
+                f"{hex(record_base)}; using ELF load bias."
+            )
+        return bias, bias
+    image_base = elf.image_base()
+    bias = load_bias if load_bias is not None else 0
+    base = image_base if image_base is not None and image_base > 0 else record_base
+    if base is None:
+        base = bias
+    if (
+        image_base is not None
+        and image_base > 0
+        and record_base is not None
+        and abs(image_base - record_base) > 0x1000
+    ):
+        warnings.append(
+            f"ELF image base {hex(image_base)} differs from session module base "
+            f"{hex(record_base)}; using ELF image base."
+        )
+    return base, bias
 
 
 def _fetch_modules(session: Any) -> dict[str, Any]:
@@ -229,22 +293,16 @@ def _module_from_session_record(
         raise ValueError(f"Cannot parse mapped module ELF {clean_path!r}: {exc}") from exc
 
     mappings = record.get("mappings") if isinstance(record.get("mappings"), list) else []
-    load_bias = elf.load_bias_from_mappings(mappings)
     record_base = _as_int(record.get("base"))
-    if load_bias is None:
-        load_bias = record_base
-    elif record_base is not None and abs(load_bias - record_base) > 0x1000:
-        warnings.append(
-            f"ELF-derived load bias {hex(load_bias)} differs from session module base "
-            f"{hex(record_base)}; using ELF load bias."
-        )
-    if load_bias is None:
+    base, bias = _compute_runtime_bases(elf, mappings, record_base, warnings)
+    if bias is None:
         warnings.append("module load base unavailable; returning file offsets only")
 
     return ModuleResolution(
         name=name,
         path=str(path_obj.resolve()),
-        base=load_bias,
+        base=base,
+        bias=bias,
         arch=elf.arch,
         endian=elf.endian,
         bits=elf.bits,
@@ -267,6 +325,7 @@ def _module_from_file(path: str, *, warnings: list[str], session: Any | None, mo
 
     name = resolved.name
     base: int | None = None
+    bias: int | None = None
     source = "file"
     if session is not None:
         # Attach session base if the same file is mapped.
@@ -286,14 +345,18 @@ def _module_from_file(path: str, *, warnings: list[str], session: Any | None, mo
                     same = False
                 if same:
                     mappings = m.get("mappings") if isinstance(m.get("mappings"), list) else []
-                    bias = elf.load_bias_from_mappings(mappings)
-                    if bias is not None:
-                        base = bias
+                    record_base = _as_int(m.get("base"))
+                    attached_base, attached_bias = _compute_runtime_bases(
+                        elf, mappings, record_base, warnings
+                    )
+                    if attached_bias is not None:
+                        base = attached_base
+                        bias = attached_bias
                         source = "session"
                         target_binary = resp.get("target_binary")
                         bases = resp.get("bases") if isinstance(resp.get("bases"), dict) else {}
                         pie_base = _as_int(bases.get("pie") or bases.get("target_pie"))
-                        name = _canonical_alias(str(m["path"]), target_binary, _as_int(m.get("base")), pie_base)
+                        name = _canonical_alias(str(m["path"]), target_binary, record_base, pie_base)
                     break
     if module_token and module_token.lower() == "libc" and name != "libc":
         name = "libc" if _is_libc(name) else name
@@ -302,6 +365,7 @@ def _module_from_file(path: str, *, warnings: list[str], session: Any | None, mo
         name=name,
         path=str(resolved),
         base=base,
+        bias=bias,
         arch=elf.arch,
         endian=elf.endian,
         bits=elf.bits,

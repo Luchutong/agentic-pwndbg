@@ -7,6 +7,8 @@ import re
 import time
 from typing import Any
 
+from agentic_pwndbg.server.gadgets.resolver import module_address
+
 PRESETS = (
     "pop_rdi",
     "pop_rsi",
@@ -835,9 +837,9 @@ def _format_row(
         "module": label,
         "offset": hex(offset),
     }
-    base = getattr(module, "base", None)
-    if base is not None:
-        row["addr"] = hex(int(base) + offset)
+    addr = module_address(module, offset)
+    if addr is not None:
+        row["addr"] = hex(addr)
     row["asm"] = entry["asm"]
     row["bytes"] = entry["bytes"]
     row["terminator"] = entry.get("terminator")

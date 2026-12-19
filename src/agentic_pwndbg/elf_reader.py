@@ -241,6 +241,11 @@ class ElfFile:
                 offset = desc_start + ((descsz + 3) & ~3)
         return None
 
+    def image_base(self) -> int | None:
+        """Lowest PT_LOAD virtual address (0x400000 for a typical non-PIE executable)."""
+        vaddrs = [seg.vaddr for seg in self.segments if seg.type == PT_LOAD]
+        return min(vaddrs) if vaddrs else None
+
     def exec_segments(self) -> list[ExecSegment]:
         out: list[ExecSegment] = []
         for seg in self.segments:
