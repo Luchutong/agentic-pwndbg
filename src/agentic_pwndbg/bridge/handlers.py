@@ -766,7 +766,13 @@ class BridgeDispatcher:
                 "breakpoints": self._list_breakpoints(),
             }
 
-        if start_action == "until_stdin":
+        stop_on_stdin = params.get("until_stdin")
+        use_until_stdin = (
+            True
+            if start_action == "until_stdin"
+            else (bool(stop_on_stdin) if stop_on_stdin is not None else start_action == "run")
+        )
+        if start_action in ("run", "until_stdin") and use_until_stdin:
             res = self.handle_run(
                 {
                     "action": "run",

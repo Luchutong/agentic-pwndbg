@@ -299,8 +299,11 @@ class GdbSession:
         until_output_regex: str | None = None,
         until_output_b64: str | None = None,
         until_idle_ms: int | None = None,
+        prefer_syscall_stop_grace_ms: int = 0,
+        deadline: float | None = None,
+        prior_stdout: bytes = b"",
     ) -> tuple[threading.Event, dict[str, Any], threading.Thread | None]:
-        """Watch unread PTY output concurrently while GDB runs and send SIGINT as soon as condition hits."""
+        """Watch unread PTY output concurrently while GDB runs and interrupt only if needed."""
         stop_watch = threading.Event()
         trigger: dict[str, Any] = {"reason": None}
         if not until_output and not until_output_regex and not until_output_b64 and not until_idle_ms:
@@ -310,28 +313,38 @@ class GdbSession:
         b64_needle = base64.b64decode(until_output_b64) if until_output_b64 else None
         regex = re.compile(until_output_regex.encode("utf-8"), re.DOTALL) if until_output_regex else None
         idle_s = max(0.03, until_idle_ms / 1000.0) if until_idle_ms else None
+        grace_s = max(0.0, prefer_syscall_stop_grace_ms / 1000.0)
 
         def _peek_unread() -> bytes:
             with self.io._condition:
                 start = max(self.io._read_cursor - self.io._buffer_offset, 0)
                 return bytes(self.io._buffer[start:])
 
+        def _stop_after_grace(reason: str) -> None:
+            trigger["reason"] = reason
+            if grace_s > 0.0:
+                eff_grace = grace_s
+                if deadline is not None:
+                    eff_grace = min(eff_grace, max(0.0, deadline - time.monotonic() - 0.04))
+                if eff_grace > 0.0 and stop_watch.wait(eff_grace):
+                    return
+            if not stop_watch.is_set() and not self.closed:
+                self._interrupt_inferior()
+
         def _watch() -> None:
             last_len = len(_peek_unread())
             last_change = time.monotonic()
             while not stop_watch.is_set() and not self.closed:
                 unread = _peek_unread()
-                if needle is not None and needle in unread:
-                    trigger["reason"] = "until_output"
-                    self._interrupt_inferior()
+                stream = prior_stdout + unread if prior_stdout else unread
+                if needle is not None and needle in stream:
+                    _stop_after_grace("until_output")
                     return
-                if b64_needle is not None and b64_needle in unread:
-                    trigger["reason"] = "until_output_b64"
-                    self._interrupt_inferior()
+                if b64_needle is not None and b64_needle in stream:
+                    _stop_after_grace("until_output_b64")
                     return
-                if regex is not None and regex.search(unread):
-                    trigger["reason"] = "until_output_regex"
-                    self._interrupt_inferior()
+                if regex is not None and regex.search(stream):
+                    _stop_after_grace("until_output_regex")
                     return
                 cur_len = len(unread)
                 now = time.monotonic()
@@ -339,8 +352,7 @@ class GdbSession:
                     last_len = cur_len
                     last_change = now
                 elif idle_s is not None and (now - last_change) >= idle_s:
-                    trigger["reason"] = "until_idle_ms"
-                    self._interrupt_inferior()
+                    _stop_after_grace("until_idle_ms")
                     return
                 stop_watch.wait(0.02)
 
@@ -361,6 +373,8 @@ class GdbSession:
         until_output_b64: str | None = None,
         until_idle_ms: int | None = None,
         io_drain_max_bytes: int = 8192,
+        prefer_syscall_stop_grace_ms: int = 0,
+        prior_stdout: bytes = b"",
     ) -> dict[str, Any]:
         """Send one NDJSON RPC request and return the structured response dict."""
         if self.closed or self._sock is None:
@@ -392,6 +406,9 @@ class GdbSession:
                 until_output_regex=until_output_regex if is_exec_method else None,
                 until_output_b64=until_output_b64 if is_exec_method else None,
                 until_idle_ms=until_idle_ms if is_exec_method else None,
+                prefer_syscall_stop_grace_ms=prefer_syscall_stop_grace_ms if is_exec_method else 0,
+                deadline=time.monotonic() + timeout_s,
+                prior_stdout=prior_stdout if is_exec_method else b"",
             )
             self._sock.settimeout(timeout_s)
             try:
@@ -419,8 +436,11 @@ class GdbSession:
                             "message": f"'{method}' timed out after {timeout_ms}ms and did not stop after SIGINT.",
                         },
                     }
-                resp["timed_out"] = True
-                resp["timeout_ms"] = timeout_ms
+                if trigger.get("reason"):
+                    resp["until_matched"] = trigger["reason"]
+                else:
+                    resp["timed_out"] = True
+                    resp["timeout_ms"] = timeout_ms
                 self._sync_metadata_and_io(
                     method,
                     resp,
@@ -428,6 +448,7 @@ class GdbSession:
                     until_output_regex=until_output_regex,
                     until_output_b64=until_output_b64,
                     io_drain_max_bytes=io_drain_max_bytes,
+                    prior_stdout=prior_stdout,
                 )
                 return self._finalize(resp, method, apply_budget=apply_budget)
             except OSError as exc:
@@ -446,6 +467,7 @@ class GdbSession:
                 until_output_regex=until_output_regex,
                 until_output_b64=until_output_b64,
                 io_drain_max_bytes=io_drain_max_bytes,
+                prior_stdout=prior_stdout,
             )
             return self._finalize(resp, method, apply_budget=apply_budget)
 
@@ -458,6 +480,7 @@ class GdbSession:
         until_output_regex: str | None = None,
         until_output_b64: str | None = None,
         io_drain_max_bytes: int = 8192,
+        prior_stdout: bytes = b"",
     ) -> None:
         pid = resp.get("inferior_pid")
         if isinstance(pid, int) and pid > 0:
@@ -503,20 +526,21 @@ class GdbSession:
                     raw_drained = base64.b64decode(delta["stdout_b64"])
                 except Exception:
                     raw_drained = b""
-            # Check expect patterns against the full raw drained buffer BEFORE response budgeting trims anything
+            # Check expect patterns against the full raw drained buffer (plus any prior chunk) BEFORE budgeting
+            combined_raw = prior_stdout + raw_drained if prior_stdout else raw_drained
             if until_output is not None or until_output_regex is not None or until_output_b64 is not None:
                 matched_pre_budget = False
-                if until_output and until_output.encode("utf-8") in raw_drained:
+                if until_output and until_output.encode("utf-8") in combined_raw:
                     matched_pre_budget = True
                 if not matched_pre_budget and until_output_b64:
                     try:
                         b64_bytes = base64.b64decode(until_output_b64, validate=True)
-                        if b64_bytes and b64_bytes in raw_drained:
+                        if b64_bytes and b64_bytes in combined_raw:
                             matched_pre_budget = True
                     except Exception:
                         pass
-                if not matched_pre_budget and until_output_regex and raw_drained:
-                    m = re.search(until_output_regex.encode("utf-8"), raw_drained, re.DOTALL)
+                if not matched_pre_budget and until_output_regex and combined_raw:
+                    m = re.search(until_output_regex.encode("utf-8"), combined_raw, re.DOTALL)
                     if m is not None and m.end() > m.start():
                         matched_pre_budget = True
                 resp["_expect_matched_raw"] = matched_pre_budget

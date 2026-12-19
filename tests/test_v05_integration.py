@@ -281,3 +281,77 @@ def test_v051_symbolic_bins_omit_empty_and_respect_limit(manager: SessionManager
     assert len(bins_limited["bins"]["largebins"]) == 4
     assert bins_limited.get("truncated") is True
 
+
+def test_v052_full_path_zero_sigint_expect_scenario_and_restart_run(
+    manager: SessionManager,
+) -> None:
+    """Verify syscall_entry (zero SIGINT) across debug_start, debug_io(expect/idle), debug_scenario, and debug_restart(run)."""
+    target = str(BIN_DIR / "target_interactive")
+
+    # 1. debug_start(auto_run=True) on --loop interactive menu -> syscall_entry
+    started = manager.create_session(
+        mode="launch",
+        binary=target,
+        args=["--loop"],
+        gdbinit_mode="pwndbg_only",
+        auto_run=True,
+    )
+    assert started["ok"] is True
+    assert started["paused_reason"] == "waiting_stdin"
+    assert started["waiting_mechanism"] == "syscall_entry"
+    assert "signal" not in started
+    assert "MENU>" in started.get("stdout_text_preview", "")
+    sid = started["session_id"]
+
+    # 2. debug_io with expect_text -> syscall_entry (NO SIGINT!)
+    io_exp = manager.io_interact(
+        sid,
+        data="40\n",
+        expect_text="MENU>",
+        expect_timeout_ms=3000,
+    )
+    assert io_exp["ok"] is True
+    assert io_exp["matched"] is True
+    assert io_exp["paused_reason"] == "waiting_stdin"
+    assert io_exp["waiting_mechanism"] == "syscall_entry"
+    assert io_exp.get("signal") is None
+    assert "ECHO:40" in io_exp.get("stdout_text_preview", "")
+
+    # 3. debug_io with explicit until_idle_ms -> still stops cleanly via syscall_entry (NO SIGINT!)
+    io_idle = manager.io_interact(
+        sid,
+        data="41\n",
+        until_idle_ms=150,
+    )
+    assert io_idle["ok"] is True
+    assert io_idle["paused_reason"] == "waiting_stdin"
+    assert io_idle["waiting_mechanism"] == "syscall_entry"
+    assert io_idle.get("signal") is None
+    assert "ECHO:41" in io_idle.get("stdout_text_preview", "")
+
+    # 4. debug_scenario [send, expect] -> syscall_entry (NO SIGINT!)
+    scen = manager.run_scenario(
+        sid,
+        [
+            {"op": "send", "data": "42\n"},
+            {"op": "expect", "text": "MENU>", "timeout_ms": 3000},
+        ],
+    )
+    assert scen["ok"] is True, f"scenario failed: {scen}"
+    exp_step = scen["results"][1]
+    assert exp_step["matched"] is True
+    assert exp_step["paused_reason"] == "waiting_stdin"
+    assert exp_step["waiting_mechanism"] == "syscall_entry"
+    assert exp_step.get("signal") is None
+    assert "ECHO:42" in exp_step.get("stdout_text_preview", "")
+
+    # 5. debug_restart(start_action="run") -> syscall_entry (NO SIGINT!)
+    restarted = manager.restart_session(sid, start_action="run", profile="minimal")
+    assert restarted["ok"] is True
+    assert restarted["paused_reason"] == "waiting_stdin"
+    assert restarted["waiting_mechanism"] == "syscall_entry"
+    assert restarted.get("signal") is None
+    assert restarted["stdout_offset_mode"] == "session_global"
+    assert "MENU>" in restarted.get("stdout_text_preview", "")
+
+

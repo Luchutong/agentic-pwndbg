@@ -14,6 +14,7 @@ from typing import Any
 
 from agentic_pwndbg import protocol
 from agentic_pwndbg.server import elf_inspect
+from agentic_pwndbg.server.inferior_io import format_escaped_preview
 from agentic_pwndbg.server.session import GdbSession
 
 
@@ -641,29 +642,32 @@ class SessionManager:
                     },
                 }
 
-        # Auto-continue workflow: write -> continue until expect/idle/stop
+        # Auto-continue workflow: write -> continue with zero-SIGINT syscall_entry preference
         if should_continue:
             written = 0
             if data is not None:
                 written = session.io.write(
                     data, encoding=encoding, append_newline=append_newline  # type: ignore[arg-type]
                 )
+            start_t = time.monotonic()
+            total_timeout_ms = (
+                expect_timeout_ms if has_expect else max(expect_timeout_ms, continue_timeout_ms)
+            )
             run_res = session.call(
                 protocol.METHOD_RUN,
                 {
                     "action": "continue",
-                    "until_stdin": (not has_expect) and (until_idle_ms is None),
+                    "until_stdin": True,
                     "profile": "minimal",
                 },
-                timeout_ms=max(expect_timeout_ms, continue_timeout_ms)
-                if not has_expect
-                else expect_timeout_ms,
+                timeout_ms=total_timeout_ms,
                 interrupt_on_timeout=True,
                 until_output=expect_text,
                 until_output_regex=expect_regex,
                 until_output_b64=expect_b64,
                 until_idle_ms=until_idle_ms or (150 if not has_expect else None),
                 io_drain_max_bytes=max(8192, max_bytes),
+                prefer_syscall_stop_grace_ms=80,
             )
             run_res["bytes_written"] = written
             run_res["auto_continued"] = True
@@ -686,6 +690,65 @@ class SessionManager:
                         expect_b64=expect_b64,
                     )
                 )
+                # Safeguard: if inferior hit read(0) BEFORE expected output arrived (e.g. worker thread
+                # or wrong prompt), finish waiting the remaining expect_timeout_ms without until_stdin.
+                if (
+                    not matched
+                    and run_res.get("paused_reason") == "waiting_stdin"
+                    and run_res.get("waiting_mechanism") == "syscall_entry"
+                ):
+                    remaining_ms = int(expect_timeout_ms - (time.monotonic() - start_t) * 1000)
+                    if remaining_ms > 50:
+                        first_offset = run_res.get("stdout_offset")
+                        first_truncated = bool(run_res.get("stdout_truncated", False))
+                        cont_res = session.call(
+                            protocol.METHOD_RUN,
+                            {"action": "continue", "until_stdin": False, "profile": "minimal"},
+                            timeout_ms=remaining_ms,
+                            interrupt_on_timeout=True,
+                            until_output=expect_text,
+                            until_output_regex=expect_regex,
+                            until_output_b64=expect_b64,
+                            until_idle_ms=until_idle_ms,
+                            io_drain_max_bytes=max(8192, max_bytes),
+                            prior_stdout=raw_out,
+                            apply_budget=False,
+                        )
+                        cont_matched_raw = bool(cont_res.pop("_expect_matched_raw", False))
+                        cont_out = b""
+                        if cont_res.get("stdout_b64"):
+                            try:
+                                cont_out = base64.b64decode(cont_res["stdout_b64"])
+                            except Exception:
+                                cont_out = b""
+                        combined = raw_out + cont_out
+                        matched = (
+                            cont_matched_raw
+                            or cont_res.get("until_matched")
+                            in ("until_output", "until_output_regex", "until_output_b64")
+                            or self._output_matches_expect(
+                                combined,
+                                expect_text=expect_text,
+                                expect_regex=expect_regex,
+                                expect_b64=expect_b64,
+                            )
+                        )
+                        run_res = cont_res
+                        run_res["bytes_written"] = written
+                        run_res["auto_continued"] = True
+                        if combined:
+                            run_res["stdout_b64"] = base64.b64encode(combined).decode("ascii")
+                            run_res["stdout_hex"] = combined.hex()
+                            run_res["stdout_len"] = len(combined)
+                            run_res["stdout_truncated"] = first_truncated or bool(
+                                cont_res.get("stdout_truncated", False)
+                            )
+                            if first_offset is not None and raw_out:
+                                run_res["stdout_offset"] = first_offset
+                            preview = format_escaped_preview(combined)
+                            run_res["stdout_text_preview"] = preview
+                            run_res["inferior_stdout_delta"] = preview
+                        run_res = session._finalize(run_res, protocol.METHOD_RUN, apply_budget=True)
                 run_res["matched"] = bool(matched)
                 if not matched:
                     run_res["ok"] = False
@@ -770,8 +833,14 @@ class SessionManager:
         clear_breakpoints: bool = False,
         profile: str = "standard",
         timeout_ms: int = 10000,
+        until_stdin: bool | None = None,
     ) -> dict[str, Any]:
         """Restart the inferior cleanly, or self-heal by recycling GDB if the session desynced."""
+        effective_until_stdin = (
+            True
+            if start_action == "until_stdin"
+            else (bool(until_stdin) if until_stdin is not None else start_action == "run")
+        )
         session = self.get_session(session_id)
         if session.is_healthy:
             session.io.reset_cursor_and_drain()
@@ -782,6 +851,7 @@ class SessionManager:
                         "start_action": start_action,
                         "clear_breakpoints": clear_breakpoints,
                         "profile": profile,
+                        "until_stdin": effective_until_stdin,
                     },
                     timeout_ms=timeout_ms,
                     interrupt_on_timeout=(start_action != "none"),
@@ -813,8 +883,8 @@ class SessionManager:
             }
 
         run_params: dict[str, Any] = {
-            "action": "run" if start_action == "until_stdin" else start_action,
-            "until_stdin": start_action == "until_stdin",
+            "action": "run" if start_action in ("run", "until_stdin") else start_action,
+            "until_stdin": effective_until_stdin if start_action in ("run", "until_stdin") else False,
             "profile": profile,
             "full_regs": True,
         }

@@ -209,6 +209,12 @@ def create_mcp_server(
         clear_breakpoints: bool = False,
         profile: Literal["minimal", "standard", "pwn", "source"] = "standard",
         timeout_ms: int = 10000,
+        until_stdin: Annotated[
+            bool | None,
+            Field(
+                description="Stop at first `read(0)` via zero-SIGINT syscall_entry (defaults true for `start_action='run'`/`'until_stdin'`; pass `false` to opt out)."
+            ),
+        ] = None,
     ) -> dict[str, Any]:
         return await _run_tool(
             "debug_restart",
@@ -219,6 +225,7 @@ def create_mcp_server(
                 clear_breakpoints=clear_breakpoints,
                 profile=profile,
                 timeout_ms=timeout_ms,
+                until_stdin=until_stdin,
             ),
             session_id=session_id,
         )
@@ -369,6 +376,7 @@ def create_mcp_server(
                     start_action="until_stdin" if until_stdin else "run",
                     profile=profile,
                     timeout_ms=timeout_ms,
+                    until_stdin=until_stdin,
                 )
             session = mgr.get_session(session_id)
             return session.call(
