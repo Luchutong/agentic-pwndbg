@@ -270,9 +270,17 @@ class HeapHandlersMixin:
                     include_empty=True,
                     vma_starts=hr[2],
                 )
-                for b in tc.get("bins", []):
-                    if b.get("idx") == idx:
-                        return int(b.get("count", 0))
+                if tc.get("found"):
+                    for b in tc.get("bins", []):
+                        if b.get("idx") == idx:
+                            cnt = b.get("count")
+                            return int(cnt) if cnt is not None else None
+                else:
+                    # glibc >= 2.42 lazily initializes tcache on the first free(); before that,
+                    # tcache points to __tcache_dummy.inactive which holds 0 entries in every bin.
+                    ver_tuple = nosym.parse_glibc_minor(glibc_ver)
+                    if ver_tuple is not None and ver_tuple >= (2, 42):
+                        return 0
             except Exception:
                 pass
             return None
