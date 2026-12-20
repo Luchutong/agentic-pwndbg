@@ -18,6 +18,9 @@ from mcp.client.streamable_http import streamable_http_client
 
 from agentic_pwndbg.cli import build_http_app
 from agentic_pwndbg.server.mcp_server import create_mcp_server
+from agentic_pwndbg.server.session import discover_pwndbg_gdbinit
+
+HAS_PWNDBG = discover_pwndbg_gdbinit() is not None
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BIN_DIR = FIXTURES_DIR / "bin"
@@ -142,7 +145,7 @@ async def test_mcp_stdio_end_to_end() -> None:
                 )
             )
             assert started["ok"] is True
-            assert started["pwndbg_loaded"] is True
+            assert started["pwndbg_loaded"] is HAS_PWNDBG
             sid = started["session_id"]
 
             try:

@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from collections.abc import Callable
 from typing import Any
 
 _NUM_BINS = 64
+_NUM_BINS_LARGE = 76  # glibc >= 2.42: TCACHE_SMALL_BINS (64) + TCACHE_LARGE_BINS (12)
 _CHUNK_FLAGS = 7
 _ReadMemory = Callable[[int, int], bytes]
 
@@ -136,6 +138,68 @@ def find_effective_heap_start(
     return heap_start
 
 
+def _tcache_entries_offset(num_bins: int, count_width: int, ptrsize: int) -> int:
+    return (num_bins * count_width + ptrsize - 1) & -ptrsize
+
+
+def _tcache_chunk_size(num_bins: int, count_width: int, ptrsize: int) -> int:
+    alignment = 2 * ptrsize
+    struct_size = _tcache_entries_offset(num_bins, count_width, ptrsize) + num_bins * ptrsize
+    return (struct_size + ptrsize + alignment - 1) & -alignment
+
+
+def _looks_like_num_slots_tcache(
+    read_memory: _ReadMemory,
+    struct_addr: int,
+    num_bins: int,
+    count_width: int,
+    ptrsize: int,
+    endian: str,
+    heap_start: int,
+    heap_end: int,
+) -> bool:
+    """Verify a delayed-init glibc >= 2.42 tcache_perthread_struct candidate."""
+    alignment = 2 * ptrsize
+    entries_offset = _tcache_entries_offset(num_bins, count_width, ptrsize)
+    data = _read(read_memory, struct_addr, entries_offset + num_bins * ptrsize)
+    if data is None:
+        return False
+    slots = [
+        int.from_bytes(data[i * count_width : (i + 1) * count_width], endian)
+        for i in range(num_bins)
+    ]
+    heads = [
+        int.from_bytes(data[entries_offset + i * ptrsize : entries_offset + (i + 1) * ptrsize], endian)
+        for i in range(num_bins)
+    ]
+    non_null_heads = []
+    for head in heads:
+        if head != 0:
+            if head % alignment != 0 or not heap_start <= head < heap_end:
+                return False
+            non_null_heads.append(head)
+    empty_pos = [slots[i] for i in range(num_bins) if heads[i] == 0 and slots[i] > 0]
+    if len(empty_pos) >= 2:
+        mode_slots, mode_freq = Counter(empty_pos).most_common(1)[0]
+        if mode_slots == 0 or mode_freq * 2 < len(empty_pos):
+            return False
+        return all(s <= mode_slots for s in slots)
+    if len(empty_pos) == 1:
+        cap = empty_pos[0]
+        return bool(non_null_heads) and all(s <= cap for s in slots)
+    # All bins populated (or disabled): verify at least one readable head with a valid next link.
+    if not non_null_heads:
+        return False
+    for head in non_null_heads[:4]:
+        words = _read_header(read_memory, head, ptrsize, endian)
+        if words is None:
+            return False
+        decoded = safe_link_decode(head, words[0])
+        if decoded != 0 and not (heap_start <= decoded < heap_end):
+            return False
+    return True
+
+
 def detect_tcache_struct(
     read_memory: _ReadMemory,
     heap_start: int,
@@ -147,17 +211,47 @@ def detect_tcache_struct(
     vma_starts: list[int] | None = None,
     start_addr: int | None = None,
 ) -> dict[str, Any] | None:
-    """Recognize a first heap allocation sized like a 64-bin tcache."""
+    """Recognize a glibc tcache_perthread_struct (64-bin legacy or 76-bin glibc >= 2.42)."""
     version = parse_glibc_minor(glibc_version)
     if ptrsize not in (4, 8) or (version is not None and version < (2, 26)):
         return None
 
     alignment = 2 * ptrsize
-    # malloc adds one size word before rounding the request to chunk alignment.
-    sizes = {
-        (_NUM_BINS * (width + ptrsize) + ptrsize + alignment - 1) & -alignment: width
-        for width in (1, 2)
-    }
+    size_64_1 = _tcache_chunk_size(_NUM_BINS, 1, ptrsize)
+    size_64_2 = _tcache_chunk_size(_NUM_BINS, 2, ptrsize)
+    size_large = _tcache_chunk_size(_NUM_BINS_LARGE, 2, ptrsize)
+
+    # Narrow candidate chunk sizes using the known glibc version so ordinary allocations
+    # matching another release's tcache size are not misidentified.
+    size_specs: dict[int, tuple[int, int, bool]] = {}
+    if version is None:
+        size_specs[size_64_1] = (_NUM_BINS, 1, False)
+        size_specs[size_64_2] = (_NUM_BINS, 2, False)
+        size_specs[size_large] = (_NUM_BINS_LARGE, 2, True)
+    elif version < (2, 30):
+        size_specs[size_64_1] = (_NUM_BINS, 1, False)
+    elif version < (2, 42):
+        size_specs[size_64_2] = (_NUM_BINS, 2, False)
+    else:
+        size_specs[size_large] = (_NUM_BINS_LARGE, 2, True)
+
+    def _build_layout(addr: int, real_size: int, spec: tuple[int, int, bool]) -> dict[str, Any]:
+        num_bins, count_width, uses_num_slots = spec
+        out: dict[str, Any] = {
+            "chunk_addr": addr,
+            "struct_addr": addr + alignment,
+            "chunk_size": real_size,
+            "num_bins": num_bins,
+            "count_width": count_width,
+            "safe_linking": True
+            if (uses_num_slots and (version is None or version >= (2, 32)))
+            else (version is not None and version >= (2, 32)),
+        }
+        if uses_num_slots:
+            out["uses_num_slots"] = True
+        return out
+
+    effective_start = heap_start
     if start_addr is None:
         effective_start = find_effective_heap_start(
             read_memory, heap_start, heap_end, vma_starts=vma_starts, ptrsize=ptrsize, endian=endian
@@ -177,17 +271,52 @@ def detect_tcache_struct(
                 continue
             size_field = header[1]
             real_size = size_field & ~_CHUNK_FLAGS
-            count_width = sizes.get(real_size)
-            if count_width is None or size_field & 2 or addr + real_size > heap_end:
+            spec = size_specs.get(real_size)
+            if spec is None or size_field & 2 or addr + real_size > heap_end:
                 break
-            return {
-                "chunk_addr": addr,
-                "struct_addr": addr + alignment,
-                "chunk_size": real_size,
-                "num_bins": _NUM_BINS,
-                "count_width": count_width,
-                "safe_linking": version is not None and version >= (2, 32),
-            }
+            if start_addr is None and spec[2] and not _looks_like_num_slots_tcache(
+                read_memory,
+                addr + alignment,
+                spec[0],
+                spec[1],
+                ptrsize,
+                endian,
+                heap_start,
+                heap_end,
+            ):
+                break
+            return _build_layout(addr, real_size, spec)
+
+    # glibc >= 2.42 lazily initializes tcache on the first free() (tcache_free_init),
+    # so the 76-bin tcache_perthread_struct can appear after earlier user allocations.
+    if start_addr is None and (version is None or version >= (2, 42)):
+        addr = effective_start
+        for _ in range(256):
+            if not (heap_start <= addr and addr + alignment <= heap_end):
+                break
+            header = _read_header(read_memory, addr, ptrsize, endian)
+            if header is None:
+                break
+            size_field = header[1]
+            real_size = size_field & ~_CHUNK_FLAGS
+            if real_size < alignment or real_size % alignment or addr + real_size > heap_end:
+                break
+            if (
+                real_size == size_large
+                and not (size_field & 2)
+                and _looks_like_num_slots_tcache(
+                    read_memory,
+                    addr + alignment,
+                    _NUM_BINS_LARGE,
+                    2,
+                    ptrsize,
+                    endian,
+                    heap_start,
+                    heap_end,
+                )
+            ):
+                return _build_layout(addr, real_size, (_NUM_BINS_LARGE, 2, True))
+            addr += real_size
     return None
 
 
@@ -229,6 +358,7 @@ def inspect_tcache(
     max_chain: int = 16,
     vma_starts: list[int] | None = None,
     start_addr: int | None = None,
+    malloc_alignment: int | None = None,
 ) -> dict[str, Any]:
     """Read tcache bins and report inconsistencies in the captured metadata."""
     result: dict[str, Any] = {"found": False, "bins": [], "anomalies": [], "entry_map": {}}
@@ -250,24 +380,51 @@ def inspect_tcache(
 
     struct_addr = layout["struct_addr"]
     count_width = layout["count_width"]
-    entries_offset = _NUM_BINS * count_width
-    data = _read(read_memory, struct_addr, entries_offset + _NUM_BINS * ptrsize)
+    num_bins = int(layout.get("num_bins", _NUM_BINS))
+    uses_num_slots = bool(layout.get("uses_num_slots", False))
+    entries_offset = _tcache_entries_offset(num_bins, count_width, ptrsize)
+    data = _read(read_memory, struct_addr, entries_offset + num_bins * ptrsize)
     if data is None:
         return result
 
     version = parse_glibc_minor(glibc_version)
-    safe_linking = layout["safe_linking"] if version is not None else None
+    safe_linking = (
+        True
+        if uses_num_slots and (version is None or version >= (2, 32))
+        else (layout["safe_linking"] if version is not None else None)
+    )
     bins, anomalies, entry_map = result["bins"], result["anomalies"], result["entry_map"]
     non_empty_count = 0
     alignment = 2 * ptrsize
+    step = malloc_alignment if (malloc_alignment and malloc_alignment >= alignment) else alignment
+    minsize = max(4 * ptrsize, step)
     max_chain = max(0, max_chain)
-    for idx in range(_NUM_BINS):
-        chunk_size = hex((idx + 2) * alignment)
-        bin_info = {"idx": idx, "chunk_size": chunk_size}
-        count_offset = idx * count_width
-        count = int.from_bytes(data[count_offset : count_offset + count_width], endian)
-        head_offset = entries_offset + idx * ptrsize
-        head = int.from_bytes(data[head_offset : head_offset + ptrsize], endian)
+    raw_counts = [
+        int.from_bytes(data[i * count_width : (i + 1) * count_width], endian)
+        for i in range(num_bins)
+    ]
+    heads = [
+        int.from_bytes(data[entries_offset + i * ptrsize : entries_offset + (i + 1) * ptrsize], endian)
+        for i in range(num_bins)
+    ]
+    max_small = (_NUM_BINS - 1) * step + minsize
+    large_base_shift = max_small.bit_length()
+
+    def _chunk_size_label(idx: int) -> str:
+        if idx < _NUM_BINS:
+            return hex(idx * step + minsize)
+        if idx == _NUM_BINS:
+            return f"{hex(max_small + step)}..{hex((1 << large_base_shift) - step)}"
+        low = 1 << (large_base_shift + idx - _NUM_BINS - 1)
+        high = (1 << (large_base_shift + idx - _NUM_BINS)) - step
+        return f"{hex(low)}..{hex(high)}"
+
+    # Walk all chains first so glibc >= 2.42 capacity inference can fall back to
+    # `raw_slots[idx] + len(chain)` when every bin is populated.
+    walked_bins: list[tuple[int, dict[str, Any], int, list[dict[str, Any]], bool, bool]] = []
+    for idx in range(num_bins):
+        bin_info = {"idx": idx, "chunk_size": _chunk_size_label(idx)}
+        head = heads[idx]
         curr = head
         chain: list[dict[str, Any]] = []
         visited: set[int] = set()
@@ -307,31 +464,62 @@ def inspect_tcache(
             )
             visited.add(curr)
             curr = next_decoded
+        reached_null = curr == 0
+        walked_bins.append((idx, bin_info, head, chain, truncated, reached_null))
 
-        if count == 0 and head:
-            anomalies.append(
-                {
-                    "type": "count_zero_with_nonnull_entry",
-                    **bin_info,
-                    "count": 0,
-                    "entry": hex(head),
-                    "message": "tcache count is 0 while entries[idx] still holds a non-NULL "
-                    "pointer (malloc will skip tcache)",
-                }
-            )
-        elif count != len(chain) and not truncated:
-            anomalies.append(
-                {
-                    "type": "count_chain_mismatch",
-                    **bin_info,
-                    "count": count,
-                    "actual_len": len(chain),
-                }
-            )
+    max_slots: int | None = None
+    if uses_num_slots:
+        empty_pos = [raw_counts[i] for i in range(num_bins) if heads[i] == 0 and raw_counts[i] > 0]
+        if empty_pos:
+            max_slots = Counter(empty_pos).most_common(1)[0][0]
+        else:
+            inferred_caps = [
+                raw_counts[idx] + len(chain)
+                for idx, _bin_info, head, chain, truncated, reached_null in walked_bins
+                if head and not truncated and reached_null
+            ]
+            if inferred_caps:
+                max_slots = Counter(inferred_caps).most_common(1)[0][0]
 
-        if count or head:
+    for idx, bin_info, head, chain, truncated, _reached_null in walked_bins:
+        count_known = True
+        if uses_num_slots:
+            raw_slot = raw_counts[idx]
+            if raw_slot == 0 and head == 0:
+                count: int | None = 0
+            elif max_slots is not None:
+                count = max(0, max_slots - raw_slot)
+            else:
+                count = None
+                count_known = False
+        else:
+            count = raw_counts[idx]
+
+        if count_known and count is not None:
+            if count == 0 and head:
+                anomalies.append(
+                    {
+                        "type": "count_zero_with_nonnull_entry",
+                        **bin_info,
+                        "count": 0,
+                        "entry": hex(head),
+                        "message": "tcache count is 0 while entries[idx] still holds a non-NULL "
+                        "pointer (malloc will skip tcache)",
+                    }
+                )
+            elif count != len(chain) and not truncated:
+                anomalies.append(
+                    {
+                        "type": "count_chain_mismatch",
+                        **bin_info,
+                        "count": count,
+                        "actual_len": len(chain),
+                    }
+                )
+
+        if (count or 0) or head:
             non_empty_count += 1
-        if include_empty or count or head:
+        if include_empty or (count or 0) or head:
             bins.append({**bin_info, "count": count, "entry": hex(head), "chain": chain})
 
     result.update(
@@ -342,6 +530,8 @@ def inspect_tcache(
         safe_linking=safe_linking,
         non_empty_count=non_empty_count,
     )
+    if uses_num_slots:
+        result.update(num_bins=num_bins, uses_num_slots=True, max_slots=max_slots)
     return result
 
 
@@ -442,7 +632,16 @@ def walk_heap_chunks(
             read_memory, heap_start, heap_end, vma_starts=vma_starts, ptrsize=ptrsize, endian=endian
         )
         if struct_chunk is not None and heap_start <= struct_chunk < heap_end:
-            effective_start = struct_chunk
+            eff_hdr = _read_header(read_memory, effective_start, ptrsize, endian)
+            eff_size = (eff_hdr[1] & ~_CHUNK_FLAGS) if eff_hdr is not None else 0
+            eff_valid = (
+                eff_hdr is not None
+                and eff_size >= 2 * ptrsize
+                and not eff_size % (2 * ptrsize)
+                and effective_start + eff_size <= heap_end
+            )
+            if struct_chunk < effective_start or not eff_valid:
+                effective_start = struct_chunk
     addr = start_addr if start_addr is not None else effective_start
     out: list[dict[str, Any]] = []
     scanned = 0

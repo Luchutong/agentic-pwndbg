@@ -44,6 +44,10 @@ class HeapHandlersMixin:
             bname = objfile.rsplit("/", 1)[-1].lower()
             return bname.startswith(("ld-linux", "ld-"))
 
+        def _is_libc_obj(objfile: str) -> bool:
+            bname = objfile.rsplit("/", 1)[-1].lower()
+            return bname.startswith(("libc.so", "libc-"))
+
         def _objfile_for_pc(pc_val: int | None, mappings: list[dict[str, Any]]) -> str:
             if pc_val is None:
                 return ""
@@ -117,6 +121,68 @@ class HeapHandlersMixin:
             if "rax" in regs:
                 return regs.get("rax")
             return regs.get("x0")
+
+        def _read_sp() -> int | None:
+            regs = fb.get_registers()
+            for reg_name in ("rsp", "esp", "sp"):
+                if reg_name in regs:
+                    return regs.get(reg_name)
+            return None
+
+        active_calls: set[tuple[int, str, int | None, int | None]] = set()
+
+        def _make_call_key(op_name: str, frame: Any) -> tuple[int, str, int | None, int | None] | None:
+            try:
+                th = gdb.selected_thread()
+                tid = int(th.num) if th is not None else 0
+                older = frame.older()
+                older_pc = int(older.pc()) if older is not None else None
+                return (tid, op_name, older_pc, _read_sp())
+            except Exception:
+                return None
+
+        _REENTRY_NAMES: dict[str, tuple[str, ...]] = {
+            "free": (
+                "tcache_free_init",
+                "free",
+                "__libc_free",
+                "__GI___libc_free",
+                "cfree",
+                "free_sized",
+                "free_aligned_sized",
+                "_int_free",
+                "_int_free_chunk",
+            ),
+            "malloc": ("malloc", "__libc_malloc", "__GI___libc_malloc", "__libc_malloc2", "_int_malloc"),
+            "calloc": ("calloc", "__libc_calloc", "__GI___libc_calloc", "__libc_calloc2"),
+            "realloc": ("realloc", "__libc_realloc", "__GI___libc_realloc"),
+        }
+
+        def _is_internal_reentry(
+            op_name: str,
+            frame: Any,
+            cur_obj: str,
+            mappings: list[dict[str, Any]],
+        ) -> bool:
+            if not _is_libc_obj(cur_obj):
+                return False
+            reentry_names = _REENTRY_NAMES.get(op_name, ())
+            try:
+                older = frame.older()
+                for _ in range(2):
+                    if older is None:
+                        break
+                    older_obj = _objfile_for_pc(int(older.pc()), mappings)
+                    older_name = (older.name() or "").strip()
+                    if _is_libc_obj(older_obj) and (
+                        older_name in reentry_names
+                        or (op_name == "free" and older_name.startswith("tcache_free"))
+                    ):
+                        return True
+                    older = older.older()
+            except Exception:
+                return False
+            return False
 
         def _caller_info(mappings: list[dict[str, Any]]) -> tuple[str | None, str]:
             try:
@@ -212,12 +278,25 @@ class HeapHandlersMixin:
             return None
 
         class _AllocFinishBp(gdb.FinishBreakpoint):
-            def __init__(self, record: dict[str, Any], *, read_ptmalloc_meta: bool = True) -> None:
+            def __init__(
+                self,
+                record: dict[str, Any],
+                *,
+                read_ptmalloc_meta: bool = True,
+                call_key: tuple[int, str, int | None, int | None] | None = None,
+            ) -> None:
                 super().__init__(gdb.selected_frame(), internal=True)
                 self.record = record
                 self.read_ptmalloc_meta = read_ptmalloc_meta
+                self.call_key = call_key
+
+            def out_of_scope(self) -> None:
+                if self.call_key is not None:
+                    active_calls.discard(self.call_key)
 
             def stop(self) -> bool:
+                if self.call_key is not None:
+                    active_calls.discard(self.call_key)
                 ret = _read_ret()
                 self.record["ptr"] = hex(ret) if ret is not None else None
                 if self.read_ptmalloc_meta and ret and ret > 0x1000:
@@ -236,12 +315,25 @@ class HeapHandlersMixin:
                 return len(events) >= max_events
 
         class _FreeFinishBp(gdb.FinishBreakpoint):
-            def __init__(self, record: dict[str, Any], tidx: int | None) -> None:
+            def __init__(
+                self,
+                record: dict[str, Any],
+                tidx: int | None,
+                *,
+                call_key: tuple[int, str, int | None, int | None] | None = None,
+            ) -> None:
                 super().__init__(gdb.selected_frame(), internal=True)
                 self.record = record
                 self.tidx = tidx
+                self.call_key = call_key
+
+            def out_of_scope(self) -> None:
+                if self.call_key is not None:
+                    active_calls.discard(self.call_key)
 
             def stop(self) -> bool:
+                if self.call_key is not None:
+                    active_calls.discard(self.call_key)
                 if self.tidx is not None:
                     tcnt = _tcache_count_for_idx(self.tidx)
                     if tcnt is not None:
@@ -255,13 +347,17 @@ class HeapHandlersMixin:
 
             def stop(self) -> bool:
                 nonlocal skipped_loader, skipped_by_filter
-                if len(events) >= max_events:
-                    return True
-                # Skip PLT trampoline stubs so each malloc/free call is recorded once at the real implementation
+                # Skip PLT stubs and inlined frames before enforcing max_events so an
+                # in-flight call's finish breakpoint can still complete and populate metadata.
+                cur_frame = None
+                cur_name = ""
                 try:
                     cur_frame = gdb.selected_frame()
+                    inline_type = getattr(gdb, "INLINE_FRAME", None)
+                    if inline_type is not None and cur_frame.type() == inline_type:
+                        return False
                     cur_name = cur_frame.name() or ""
-                    if cur_name.endswith("@plt"):
+                    if cur_name.endswith(("@plt", "@plt.sec")):
                         return False
                     cur_pc = int(cur_frame.pc())
                 except Exception:
@@ -273,6 +369,17 @@ class HeapHandlersMixin:
                 if skip_loader and cur_is_loader:
                     skipped_loader += 1
                     return False
+
+                # Skip internal glibc re-entry (e.g., glibc >= 2.42 tcache_free_init -> __libc_free)
+                # both when stacked normally and when tail-call optimized onto the same caller frame.
+                call_key = _make_call_key(self.op_name, cur_frame) if cur_frame is not None else None
+                if call_key is not None and call_key in active_calls:
+                    return False
+                if cur_frame is not None and _is_internal_reentry(self.op_name, cur_frame, cur_obj, mappings):
+                    return False
+
+                if len(events) >= max_events:
+                    return True
 
                 caller_str, caller_obj = _caller_info(mappings)
                 caller_is_loader = bool(caller_obj and _is_loader_obj(caller_obj))
@@ -299,6 +406,7 @@ class HeapHandlersMixin:
                 if not cur_is_loader:
                     _resolve_glibc_tcache(mappings)
 
+                installed_finish_bp = False
                 if self.op_name == "malloc":
                     sz = _read_arg(0)
                     if cur_is_loader:
@@ -310,7 +418,14 @@ class HeapHandlersMixin:
                         rec["size"] = hex(sz) if sz is not None else None
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
+                        finish_bps.append(
+                            _AllocFinishBp(
+                                rec, read_ptmalloc_meta=not cur_is_loader, call_key=call_key
+                            )
+                        )
+                        installed_finish_bp = True
+                        if call_key is not None:
+                            active_calls.add(call_key)
                     except Exception:
                         pass
                 elif self.op_name == "calloc":
@@ -338,7 +453,14 @@ class HeapHandlersMixin:
                             rec["size"] = hex(nm * es)
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
+                        finish_bps.append(
+                            _AllocFinishBp(
+                                rec, read_ptmalloc_meta=not cur_is_loader, call_key=call_key
+                            )
+                        )
+                        installed_finish_bp = True
+                        if call_key is not None:
+                            active_calls.add(call_key)
                     except Exception:
                         pass
                 elif self.op_name == "realloc":
@@ -354,7 +476,14 @@ class HeapHandlersMixin:
                         rec["size"] = hex(sz) if sz is not None else None
                     events.append(rec)
                     try:
-                        finish_bps.append(_AllocFinishBp(rec, read_ptmalloc_meta=not cur_is_loader))
+                        finish_bps.append(
+                            _AllocFinishBp(
+                                rec, read_ptmalloc_meta=not cur_is_loader, call_key=call_key
+                            )
+                        )
+                        installed_finish_bp = True
+                        if call_key is not None:
+                            active_calls.add(call_key)
                     except Exception:
                         pass
                 elif self.op_name == "free":
@@ -372,12 +501,15 @@ class HeapHandlersMixin:
                         except Exception:
                             pass
                     events.append(rec)
-                    if tidx is not None:
+                    if not cur_is_loader:
                         try:
-                            finish_bps.append(_FreeFinishBp(rec, tidx))
+                            finish_bps.append(_FreeFinishBp(rec, tidx, call_key=call_key))
+                            installed_finish_bp = True
+                            if call_key is not None:
+                                active_calls.add(call_key)
                         except Exception:
                             pass
-                return len(events) >= max_events and self.op_name == "free" and rec.get("tcache_idx") is None
+                return len(events) >= max_events and not installed_finish_bp
 
         def _cleanup_and_build() -> dict[str, Any]:
             for bp in created_bps + list(finish_bps):

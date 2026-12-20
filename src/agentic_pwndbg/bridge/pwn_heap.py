@@ -129,6 +129,67 @@ def _libc_rw_segments_and_malloc_hook() -> tuple[list[tuple[int, int]], int | No
     return rw_segments, match[0] if match is not None else None
 
 
+def _resolve_tcache_chunk_addr(
+    heap_region: tuple[int, int, list[int]] | None,
+    ptrsize: int,
+) -> int | None:
+    """Resolve libc's static `malloc.c::tcache` chunk header via GDB debuginfo when available."""
+    if heap_region is None:
+        return None
+    from agentic_pwndbg.bridge import pwndbg_adapter as pwn
+
+    try:
+        # Scope to malloc.c so an application local/global named `tcache` is never resolved.
+        struct_addr = int(pwn.gdb.parse_and_eval("(unsigned long)'malloc.c'::tcache"))
+    except Exception:
+        return None
+    chunk_addr = struct_addr - 2 * ptrsize
+    # Ignore NULL and glibc >= 2.42 static __tcache_dummy.inactive (outside [heap]).
+    if heap_region[0] <= chunk_addr < heap_region[1]:
+        return chunk_addr
+    return None
+
+
+def _inspect_tcache_with_fallback(
+    nosym: Any,
+    read_mem: Any,
+    heap_region: tuple[int, int, list[int]],
+    *,
+    glibc_version: str | None,
+    ptrsize: int,
+    endian: str,
+    include_empty: bool = False,
+    start_addr: int | None = None,
+    malloc_alignment: int | None = None,
+) -> dict[str, Any]:
+    res = nosym.inspect_tcache(
+        read_mem,
+        heap_region[0],
+        heap_region[1],
+        glibc_version=glibc_version,
+        ptrsize=ptrsize,
+        endian=endian,
+        include_empty=include_empty,
+        vma_starts=heap_region[2],
+        start_addr=start_addr,
+        malloc_alignment=malloc_alignment,
+    )
+    if not res.get("found") and start_addr is not None:
+        res = nosym.inspect_tcache(
+            read_mem,
+            heap_region[0],
+            heap_region[1],
+            glibc_version=glibc_version,
+            ptrsize=ptrsize,
+            endian=endian,
+            include_empty=include_empty,
+            vma_starts=heap_region[2],
+            start_addr=None,
+            malloc_alignment=malloc_alignment,
+        )
+    return res
+
+
 def inspect_heap(
     view: str = "summary",
     address: int | None = None,
@@ -171,7 +232,17 @@ def inspect_heap(
     arch_info = pwn.fb.get_arch_info()
     ptrsize = int(arch_info["ptrsize"])
     endian = str(arch_info["endian"])
+    arch_name = str(arch_info.get("arch") or "").lower()
     glibc_ver = pwn._detect_glibc_version()
+    glibc_ver_tuple = nosym.parse_glibc_minor(glibc_ver)
+    # i386 glibc >= 2.26 uses 16-byte MALLOC_ALIGNMENT despite 4-byte pointers.
+    malloc_alignment = (
+        16
+        if ptrsize == 4
+        and any(tok in arch_name for tok in ("i386", "i686", "x86"))
+        and (glibc_ver_tuple is None or glibc_ver_tuple >= (2, 26))
+        else 2 * ptrsize
+    )
     has_tcache = nosym.has_tcache_support(glibc_ver)
     detected_region = pwn._find_heap_region()
     if heap_start is not None or heap_end is not None:
@@ -186,6 +257,8 @@ def inspect_heap(
     else:
         heap_region = detected_region
 
+    tcache_start = _resolve_tcache_chunk_addr(heap_region, ptrsize) if has_tcache else None
+
     # Dedicated views powered directly by symbol-free memory inspection (always work even on stripped libc!)
     if view == "tcache":
         if not has_tcache:
@@ -199,15 +272,16 @@ def inspect_heap(
             }
         if heap_region is None:
             return {"supported": True, "initialized": False, "message": "No [heap] mapping found yet."}
-        tcache = nosym.inspect_tcache(
+        tcache = _inspect_tcache_with_fallback(
+            nosym,
             pwn._read_mem_bytes,
-            heap_region[0],
-            heap_region[1],
+            heap_region,
             glibc_version=glibc_ver,
             ptrsize=ptrsize,
             endian=endian,
             include_empty=include_empty,
-            vma_starts=heap_region[2],
+            start_addr=tcache_start,
+            malloc_alignment=malloc_alignment,
         )
         return {
             "supported": True,
@@ -224,14 +298,15 @@ def inspect_heap(
         chunks_list: list[dict[str, Any]] = []
         if heap_region is not None:
             if has_tcache:
-                tcache = nosym.inspect_tcache(
+                tcache = _inspect_tcache_with_fallback(
+                    nosym,
                     pwn._read_mem_bytes,
-                    heap_region[0],
-                    heap_region[1],
+                    heap_region,
                     glibc_version=glibc_ver,
                     ptrsize=ptrsize,
                     endian=endian,
-                    vma_starts=heap_region[2],
+                    start_addr=tcache_start,
+                    malloc_alignment=malloc_alignment,
                 )
             walked = nosym.walk_heap_chunks(
                 pwn._read_mem_bytes,
@@ -282,14 +357,15 @@ def inspect_heap(
 
     # Prepare tcache metadata when heap exists and glibc supports tcache (>= 2.26)
     tcache_meta = (
-        nosym.inspect_tcache(
+        _inspect_tcache_with_fallback(
+            nosym,
             pwn._read_mem_bytes,
-            heap_region[0],
-            heap_region[1],
+            heap_region,
             glibc_version=glibc_ver,
             ptrsize=ptrsize,
             endian=endian,
-            vma_starts=heap_region[2],
+            start_addr=tcache_start,
+            malloc_alignment=malloc_alignment,
         )
         if heap_region is not None and has_tcache
         else None

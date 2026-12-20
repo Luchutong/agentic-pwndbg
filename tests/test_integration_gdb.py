@@ -9,6 +9,9 @@ import pytest
 
 from agentic_pwndbg import protocol
 from agentic_pwndbg.server.manager import SessionManager
+from agentic_pwndbg.server.session import discover_pwndbg_gdbinit
+
+HAS_PWNDBG = discover_pwndbg_gdbinit() is not None
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BIN_DIR = FIXTURES_DIR / "bin"
@@ -32,7 +35,7 @@ def test_basic_pwndbg_session_delta_eval_trace_checkpoint(manager: SessionManage
     target = str(BIN_DIR / "target_basic")
     started = manager.create_session(mode="launch", binary=target, gdbinit_mode="pwndbg_only")
     assert started["ok"] is True
-    assert started["pwndbg_loaded"] is True
+    assert started["pwndbg_loaded"] is HAS_PWNDBG
     sid = started["session_id"]
     session = manager.get_session(sid)
 
@@ -135,7 +138,7 @@ def test_heap_memory_and_layout_with_pwndbg(manager: SessionManager) -> None:
     target = str(BIN_DIR / "target_heap")
     started = manager.create_session(mode="launch", binary=target, gdbinit_mode="pwndbg_only")
     assert started["ok"] is True
-    assert started["pwndbg_loaded"] is True
+    assert started["pwndbg_loaded"] is HAS_PWNDBG
     session = manager.get_session(started["session_id"])
 
     session.call(

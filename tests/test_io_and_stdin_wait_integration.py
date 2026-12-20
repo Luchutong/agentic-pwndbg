@@ -11,6 +11,9 @@ import pytest
 
 from agentic_pwndbg import protocol
 from agentic_pwndbg.server.manager import SessionManager
+from agentic_pwndbg.server.session import discover_pwndbg_gdbinit
+
+HAS_PWNDBG = discover_pwndbg_gdbinit() is not None
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
 BIN_DIR = FIXTURES_DIR / "bin"
@@ -230,6 +233,7 @@ def test_v05_raw_memory_libc_build_id_and_heuristic_main_arena(manager: SessionM
     assert len(bins["bins"]["unsortedbin"]) >= 1
 
 
+@pytest.mark.skipif(not HAS_PWNDBG, reason="pwndbg not installed")
 def test_v051_symbolic_bins_omit_empty_and_respect_limit(manager: SessionManager) -> None:
     """Symbolic inspect_heap(view='bins') must omit empty ['0x0'] buckets by default and honor limit."""
     target = str(BIN_DIR / "target_heap")

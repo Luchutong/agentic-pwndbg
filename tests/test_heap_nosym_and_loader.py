@@ -720,3 +720,182 @@ def test_get_elf_symbol_info_prefers_defined_default_version(tmp_path, monkeypat
     assert elf_inspect.get_elf_symbol_info(path, "example@GLIBC_2.2.5")["size"] == 16
     assert elf_inspect.get_elf_symbol_info(path, "example_data")["size"] == 32
     assert elf_inspect.get_elf_symbol_info(path, "ex") is None
+
+
+def test_glibc_243_delayed_76_bin_num_slots_tcache_and_walk():
+    """glibc >= 2.42 uses 76 bins, countdown num_slots[], and delayed tcache_init after user chunks."""
+    memory = MemoryImage(size=0x2000, ptrsize=8, endian="little")
+    # Three user chunks allocated BEFORE tcache_perthread_struct is lazily created on first free().
+    chunk_a = memory.start
+    chunk_b = chunk_a + 0x30
+    chunk_c = chunk_b + 0x50
+    tcache_chunk = chunk_c + 0x20
+    top_chunk = tcache_chunk + 0x300
+
+    memory.header(chunk_a, 0x31)
+    memory.header(chunk_b, 0x51)
+    memory.header(chunk_c, 0x21)
+    memory.header(tcache_chunk, 0x301)  # 76-bin tcache_perthread_struct on 64-bit
+    memory.header(top_chunk, (memory.end - top_chunk) | 1)
+
+    struct_addr = tcache_chunk + 0x10
+    entries_offset = 76 * 2  # 152 (0x98), 8-byte aligned
+    # Initialize all 76 num_slots to mp_.tcache_count = 7
+    for idx in range(76):
+        memory.word(struct_addr + idx * 2, 7, width=2)
+
+    # Free chunk_b (size 0x50 -> tc_idx 3): num_slots[3] decrements 7 -> 6, entries[3] = user_b
+    user_b = chunk_b + 0x10
+    memory.word(struct_addr + 3 * 2, 6, width=2)
+    memory.word(struct_addr + entries_offset + 3 * 8, user_b)
+    memory.word(user_b, 0 ^ (user_b >> 12))  # safe-linked NULL
+    memory.word(user_b + 8, 0xCAFEBABE12345678)  # random tcache_key
+
+    # Disabled bin (num_slots == 0, head == NULL) must report count == 0 without anomaly
+    memory.word(struct_addr + 70 * 2, 0, width=2)
+
+    tcache = heap_nosym.inspect_tcache(
+        memory.read,
+        memory.start,
+        memory.end,
+        glibc_version="2.43-2ubuntu2.8",
+        include_empty=False,
+    )
+    assert tcache["found"] is True
+    assert tcache["chunk_addr"] == hex(tcache_chunk)
+    assert tcache["struct_addr"] == hex(struct_addr)
+    assert tcache["num_bins"] == 76
+    assert tcache["uses_num_slots"] is True
+    assert tcache["max_slots"] == 7
+    assert tcache["safe_linking"] is True
+    assert tcache["anomalies"] == []
+    assert tcache["non_empty_count"] == 1
+    assert len(tcache["bins"]) == 1
+    assert tcache["bins"][0]["idx"] == 3
+    assert tcache["bins"][0]["chunk_size"] == "0x50"
+    assert tcache["bins"][0]["count"] == 1
+    assert tcache["bins"][0]["chain"][0]["addr"] == hex(user_b)
+
+    # include_empty=True exposes all 76 bins including logarithmic large bins
+    full = heap_nosym.inspect_tcache(
+        memory.read,
+        memory.start,
+        memory.end,
+        glibc_version="2.43",
+        include_empty=True,
+    )
+    assert len(full["bins"]) == 76
+    assert full["bins"][63]["chunk_size"] == "0x410"
+    assert full["bins"][64]["chunk_size"] == "0x420..0x7f0"
+    assert full["bins"][65]["chunk_size"] == "0x800..0xff0"
+
+    # walk_heap_chunks must NOT skip chunks allocated before delayed tcache_perthread_struct
+    walked = heap_nosym.walk_heap_chunks(
+        memory.read,
+        memory.start,
+        memory.end,
+        tcache_info=tcache,
+    )
+    assert [c["addr"] for c in walked["chunks"]] == [
+        hex(chunk_a),
+        hex(chunk_b),
+        hex(chunk_c),
+        hex(tcache_chunk),
+        hex(top_chunk),
+    ]
+    assert [c["status"] for c in walked["chunks"]] == [
+        "in_use",
+        "tcache_free",
+        "in_use",
+        "tcache_struct",
+        "top_chunk",
+    ]
+
+
+def test_glibc_243_delayed_tcache_32bit():
+    memory = MemoryImage(start=0x56558000, size=0x1000, ptrsize=4, endian="little")
+    chunk_a = memory.start
+    tcache_chunk = chunk_a + 0x20
+    memory.header(chunk_a, 0x21)
+    memory.header(tcache_chunk, 0x1D1)  # 76-bin tcache on 32-bit
+    struct_addr = tcache_chunk + 8
+    for idx in range(76):
+        memory.word(struct_addr + idx * 2, 7, width=2)
+
+    layout = heap_nosym.detect_tcache_struct(
+        memory.read, memory.start, memory.end, glibc_version="2.43", ptrsize=4, endian="little"
+    )
+    assert layout is not None
+    assert layout["chunk_addr"] == tcache_chunk
+    assert layout["num_bins"] == 76
+    assert layout["uses_num_slots"] is True
+
+
+def test_glibc_243_version_filtering_high_tunable_and_all_occupied_bins():
+    # 1. On glibc 2.43, an ordinary 0x290 first user chunk must NOT mask a delayed 0x300 tcache.
+    memory = MemoryImage(size=0x2000, ptrsize=8, endian="little")
+    user_290 = memory.start
+    tcache_chunk = user_290 + 0x290
+    memory.header(user_290, 0x291)
+    memory.header(tcache_chunk, 0x301)
+    struct_addr = tcache_chunk + 0x10
+    for idx in range(76):
+        memory.word(struct_addr + idx * 2, 2048, width=2)  # high tunable tcache_count > 1024
+
+    res = heap_nosym.inspect_tcache(
+        memory.read, memory.start, memory.end, glibc_version="2.43"
+    )
+    assert res["found"] is True
+    assert res["chunk_addr"] == hex(tcache_chunk)
+    assert res["max_slots"] == 2048
+    assert res["anomalies"] == []
+
+    # 2. On glibc 2.39, a 0x300 chunk must NOT be misidentified as a 76-bin tcache.
+    mem239 = MemoryImage(size=0x1000, ptrsize=8, endian="little")
+    mem239.header(mem239.start, 0x301)
+    assert (
+        heap_nosym.detect_tcache_struct(
+            mem239.read, mem239.start, mem239.end, glibc_version="2.39"
+        )
+        is None
+    )
+
+    # 3. All 76 bins occupied (1 entry each, num_slots == 6) infers max_slots == 7 with zero anomalies.
+    mem_full = MemoryImage(size=0x4000, ptrsize=8, endian="little")
+    tc_full = mem_full.start + 0x20
+    mem_full.header(mem_full.start, 0x21)
+    mem_full.header(tc_full, 0x301)
+    s_addr = tc_full + 0x10
+    entries_off = 76 * 2
+    for idx in range(76):
+        entry = tc_full + 0x300 + idx * 0x20 + 0x10
+        mem_full.word(s_addr + idx * 2, 6, width=2)
+        mem_full.word(s_addr + entries_off + idx * 8, entry)
+        mem_full.word(entry, 0 ^ (entry >> 12))
+        mem_full.word(entry + 8, 0xDEADBEEF)
+
+    full_res = heap_nosym.inspect_tcache(
+        mem_full.read, mem_full.start, mem_full.end, glibc_version="2.43"
+    )
+    assert full_res["found"] is True
+    assert full_res["max_slots"] == 7
+    assert full_res["non_empty_count"] == 76
+    assert full_res["anomalies"] == []
+    assert all(b["count"] == 1 for b in full_res["bins"])
+
+    # 4. i386 with 16-byte MALLOC_ALIGNMENT labels bin 63..64 accurately.
+    mem_i386 = MemoryImage(start=0x56558000, size=0x1000, ptrsize=4, endian="little")
+    mem_i386.header(mem_i386.start, 0x1D1)
+    for idx in range(76):
+        mem_i386.word(mem_i386.start + 8 + idx * 2, 7, width=2)
+    i386_res = heap_nosym.inspect_tcache(
+        mem_i386.read,
+        mem_i386.start,
+        mem_i386.end,
+        glibc_version="2.43",
+        ptrsize=4,
+        include_empty=True,
+        malloc_alignment=16,
+    )
+    assert i386_res["bins"][63]["chunk_size"] == "0x400"
+    assert i386_res["bins"][64]["chunk_size"] == "0x410..0x7f0"
