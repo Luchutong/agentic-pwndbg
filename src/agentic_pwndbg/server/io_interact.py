@@ -79,6 +79,7 @@ def io_interact(
     auto_continue: bool | str = "auto",
     until_idle_ms: int | None = None,
     continue_timeout_ms: int = 5000,
+    raw_mode: bool | None = None,
     _validate_patterns: Callable[..., None] = validate_expect_patterns,
     _matches_expect: Callable[..., bool] = output_matches_expect,
 ) -> dict[str, Any]:
@@ -105,6 +106,9 @@ def io_interact(
             )
     else:
         ac_mode = "true" if auto_continue else "false"
+
+    if raw_mode is not None:
+        session.io.set_raw(raw_mode)
 
     should_continue = False
     if ac_mode == "true":
@@ -244,16 +248,45 @@ def io_interact(
             run_res["matched"] = bool(matched)
             if not matched:
                 run_res["ok"] = False
-                run_res["timed_out"] = True
-                run_res.setdefault(
-                    "error",
-                    {
-                        "code": protocol.ERR_TIMEOUT,
-                        "stage": "debug_io",
-                        "message": "Expected output pattern was not observed before inferior stopped or timed out.",
-                        "recoverable": True,
-                    },
-                )
+                was_timed_out = bool(run_res.get("timed_out"))
+                stop_reason = run_res.get("stop_reason")
+                sig = run_res.get("signal")
+                alive = run_res.get("alive")
+                err_obj: dict[str, Any] = {"stage": "debug_io", "recoverable": True}
+                run_res["timed_out"] = False
+                if (
+                    not was_timed_out
+                    and stop_reason == "signal"
+                    and sig
+                    and not run_res.get("until_matched")
+                ):
+                    err_obj.update(
+                        code=protocol.ERR_SIGNAL,
+                        signal=sig,
+                        message=f"Inferior stopped on signal {sig} before expected output was observed.",
+                    )
+                    if sig == "SIGABRT":
+                        err_obj["abort"] = True
+                elif not was_timed_out and (stop_reason == "exited" or alive is False):
+                    exit_code = run_res.get("exit_code")
+                    err_obj.update(
+                        code=protocol.ERR_EXITED,
+                        exit_code=exit_code,
+                        message=f"Inferior exited (code={exit_code}) before expected output was observed.",
+                    )
+                elif not was_timed_out and stop_reason == "breakpoint":
+                    err_obj.update(
+                        code=protocol.ERR_BREAKPOINT,
+                        bp_ids=run_res.get("bp_ids"),
+                        message="Inferior hit a breakpoint before expected output was observed.",
+                    )
+                else:
+                    run_res["timed_out"] = True
+                    err_obj.update(
+                        code=protocol.ERR_TIMEOUT,
+                        message="Expected output pattern was not observed before inferior stopped or timed out.",
+                    )
+                run_res.setdefault("error", err_obj)
         return run_res
 
     if has_expect:

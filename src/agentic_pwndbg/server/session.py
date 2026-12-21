@@ -88,6 +88,7 @@ class GdbSession:
         gdb_binary: str = "gdb",
         gdbinit_mode: str = "pwndbg_only",
         pwndbg_path: str | None = None,
+        pty_raw: bool = True,
     ) -> None:
         self.session_id = session_id or uuid.uuid4().hex[:12]
         self.gdb_binary = gdb_binary
@@ -98,10 +99,14 @@ class GdbSession:
 
         # Atomically create a private 0700 scratch directory for sockets & spilled outputs
         self.scratch_dir = Path(tempfile.mkdtemp(prefix=f"agentic-pwndbg-{self.session_id}-"))
-        os.chmod(self.scratch_dir, 0o700)
         self.sock_path = self.scratch_dir / "bridge.sock"
 
-        self.io = InferiorIO()
+        try:
+            os.chmod(self.scratch_dir, 0o700)
+            self.io = InferiorIO(raw=pty_raw)
+        except BaseException:
+            shutil.rmtree(self.scratch_dir, ignore_errors=True)
+            raise
         self.driver: ManagedDriver | None = None
         self._proc: subprocess.Popen[bytes] | None = None
         self._sock: socket.socket | None = None

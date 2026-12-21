@@ -691,9 +691,13 @@ def test_check_glibc_compatibility_reports_explicit_or_colocated_loader(
         target, str(libc.parent), ld_path=loader if release is not None else None
     )
     assert result["selected_libc"] == str(libc)
-    assert result["compatible"], result["warnings"]
     assert result["loader_path"] == str(loader)
     assert result["loader_match"] == expected and result["loader_note"]
+    if expected == "mismatch":
+        assert not result["compatible"]
+        assert result["loader_note"] in result["warnings"]
+    else:
+        assert result["compatible"], result["warnings"]
 
 
 def test_get_elf_symbol_info_prefers_defined_default_version(tmp_path, monkeypatch):

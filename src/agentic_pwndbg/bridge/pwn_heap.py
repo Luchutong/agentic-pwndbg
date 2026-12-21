@@ -118,15 +118,34 @@ def _libc_rw_segments_and_malloc_hook() -> tuple[list[tuple[int, int]], int | No
             rw_segments.append((int(m["start"]), int(m["end"])))
 
     elf = pwn.get_local_elf(libc_path, local=pwn.fb.is_local_native_target())
-    if elf is None:
-        return rw_segments, None
     bias = pwn.module_load_bias(elf, libc_maps)
     start, end = pwn.module_address_range(libc_maps, mappings, elf, bias)
+    # Include adjacent anonymous rw .bss mappings covered by libc's final PT_LOAD memsz.
+    seen_segs = set(rw_segments)
+    for m in mappings:
+        if m.get("objfile"):
+            continue
+        perms = str(m.get("perms") or "")
+        if "r" not in perms or "w" not in perms:
+            continue
+        m_start, m_end = int(m["start"]), int(m["end"])
+        if start <= m_start < end:
+            seg = (m_start, min(m_end, end))
+            if seg not in seen_segs and seg[1] > seg[0]:
+                rw_segments.append(seg)
+                seen_segs.add(seg)
+
+    if elf is None:
+        if pwn.is_deleted_mapping(libc_path):
+            return rw_segments, None
+        return rw_segments, pwn.module_gdb_symbol("__malloc_hook", start, end)
     try:
         match = pwn.module_elf_symbol("__malloc_hook", elf, bias, start, end, module_key="libc")
     except pwn.ThreadLocalSymbolError:
         return rw_segments, None
-    return rw_segments, match[0] if match is not None else None
+    if match is not None:
+        return rw_segments, match[0]
+    return rw_segments, pwn.module_gdb_symbol("__malloc_hook", start, end)
 
 
 def _resolve_tcache_chunk_addr(
@@ -456,6 +475,19 @@ def inspect_heap(
                 ptrsize=ptrsize,
                 endian=endian,
             )
+            if located is None and top_chunk_int is not None:
+                # Retry without pinning top_chunk_addr in case a truncated/damaged chunk walk misidentified top.
+                located = nosym.locate_main_arena_nosym(
+                    pwn._read_mem_bytes,
+                    heap_region[0],
+                    heap_region[1],
+                    rw_segments=rw_segs,
+                    glibc_version=glibc_ver,
+                    malloc_hook_addr=malloc_hook_addr,
+                    top_chunk_addr=None,
+                    ptrsize=ptrsize,
+                    endian=endian,
+                )
             if located is not None:
                 resolved_arena_addr = int(located["main_arena_int"])
                 arena_mode = "main_arena_heuristic"

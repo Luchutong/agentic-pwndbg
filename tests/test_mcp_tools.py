@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import socket
 import subprocess
@@ -68,6 +69,143 @@ def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))
         return int(s.getsockname()[1])
+
+
+@pytest.mark.asyncio
+async def test_mcp_debug_io_switches_pty_mode_and_preserves_binary_input() -> None:
+    mcp, mgr = create_mcp_server()
+    try:
+        started = _extract_tool_json(await mcp.call_tool("debug_start", {
+            "binary": "/bin/cat",
+            "gdbinit_mode": "plain_gdb",
+            "auto_run": "until_stdin",
+            "pty_raw": False,
+        }))
+        assert started["ok"], started
+        assert started["inferior_tty_raw"] is False
+        sid = started["session_id"]
+        session = mgr.get_session(sid)
+        assert session.init_params["pty_raw"] is False
+
+        payload = b"\x00\x03\x04"
+        encoded = base64.b64encode(payload).decode("ascii")
+        out = _extract_tool_json(await mcp.call_tool("debug_io", {
+            "session_id": sid,
+            "data": payload.hex(),
+            "encoding": "hex",
+            "expect_b64": encoded,
+            "raw_mode": True,
+        }))
+        assert out["ok"] and out["matched"], out
+        assert out["bytes_written"] == len(payload)
+        assert base64.b64decode(out["stdout_b64"]) == payload
+
+        out = _extract_tool_json(await mcp.call_tool("debug_io", {
+            "session_id": sid, "raw_mode": False, "read_timeout_ms": 0,
+        }))
+        assert out["ok"] and not session.io.is_raw()
+
+        session.close()
+        restarted = _extract_tool_json(await mcp.call_tool("debug_restart", {
+            "session_id": sid, "start_action": "none",
+        }))
+        assert restarted["ok"] and restarted["recovered_gdb"]
+        assert not mgr.get_session(sid).io.is_raw()
+    finally:
+        mgr.close_all()
+
+
+@pytest.fixture(scope="module")
+def expect_stop_target(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    path = tmp_path_factory.mktemp("expect-stop") / "target"
+    subprocess.run(
+        ["gcc", "-g", "-O0", "-x", "c", "-o", str(path), "-"],
+        input="""
+        #include <stdlib.h>
+        #include <string.h>
+        #include <unistd.h>
+
+        void stop_here(void) {}
+
+        int main(int argc, char **argv) {
+            char input;
+            if (argc != 2 || read(0, &input, 1) != 1)
+                return 1;
+            const char diagnostic[] = "before stop";
+            if (write(1, diagnostic, sizeof(diagnostic) - 1) != sizeof(diagnostic) - 1)
+                return 2;
+            if (strcmp(argv[1], "timeout") == 0)
+                pause();
+            if (strcmp(argv[1], "signal") == 0)
+                abort();
+            if (strcmp(argv[1], "breakpoint") == 0)
+                stop_here();
+            return 17;
+        }
+        """,
+        text=True,
+        check=True,
+    )
+    return path
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool", ["debug_io", "debug_scenario"])
+@pytest.mark.parametrize("stop", ["signal", "exited", "breakpoint", "timeout"])
+async def test_mcp_expect_reports_stop_before_match(
+    expect_stop_target: Path, tool: str, stop: str,
+) -> None:
+    mcp, mgr = create_mcp_server()
+    try:
+        params: dict[str, Any] = {
+            "binary": str(expect_stop_target),
+            "args": [stop],
+            "gdbinit_mode": "plain_gdb",
+            "auto_run": "until_stdin",
+        }
+        if stop == "breakpoint":
+            params["breakpoints"] = [{"location": "stop_here"}]
+        started = _extract_tool_json(await mcp.call_tool("debug_start", params))
+        assert started["ok"] and started["paused_reason"] == "waiting_stdin", started
+        sid = started["session_id"]
+        timeout_ms = 700 if stop == "timeout" else 3000
+
+        if tool == "debug_io":
+            out = _extract_tool_json(await mcp.call_tool(tool, {
+                "session_id": sid, "data": "x", "expect_text": "never printed",
+                "expect_timeout_ms": timeout_ms,
+            }))
+        else:
+            scenario = _extract_tool_json(await mcp.call_tool(tool, {
+                "session_id": sid,
+                "steps": [
+                    {"op": "send", "data": "x"},
+                    {"op": "expect", "expect_text": "never printed", "timeout_ms": timeout_ms},
+                ],
+            }))
+            assert scenario["ok"] is False, scenario
+            out = scenario["results"][1]
+
+        assert out["ok"] is out["matched"] is False, out
+        assert out["timed_out"] is (stop == "timeout"), out
+        assert "before stop" in out["stdout_text_preview"]
+        if stop != "timeout":
+            assert out["stop_reason"] == stop
+        error = out["error"]
+        assert error["code"] == stop
+        assert error["stage"] == "debug_io"
+        assert error["recoverable"] is True
+        if stop == "signal":
+            assert out["signal"] == error["signal"] == "SIGABRT"
+            assert error["abort"] is True
+            assert out["registers"]["mode"] != "error"
+        elif stop == "exited":
+            assert out["exit_code"] == error["exit_code"] == 17
+        elif stop == "breakpoint":
+            assert error["bp_ids"] == out["bp_ids"]
+            assert len(error["bp_ids"]) == 1
+    finally:
+        mgr.close_all()
 
 
 @pytest.mark.asyncio
@@ -313,6 +451,11 @@ def test_mcp_schema_token_budget_and_portability() -> None:
 
     assert {t.name for t in tools} == EXPECTED_TOOLS
     assert len(_SERVER_INSTRUCTIONS) <= 1200
+    schemas = {t.name: t.input_schema["properties"] for t in tools}
+    assert schemas["debug_start"]["pty_raw"]["type"] == "boolean"
+    assert schemas["debug_start"]["pty_raw"]["default"] is True
+    assert schemas["debug_io"]["raw_mode"]["type"] == ["boolean", "null"]
+    assert "raw_mode" not in next(t for t in tools if t.name == "debug_io").input_schema.get("required", [])
 
     desc_lengths = [len(t.description or "") for t in tools]
     assert sum(desc_lengths) <= 4000

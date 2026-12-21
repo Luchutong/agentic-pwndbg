@@ -34,6 +34,9 @@ from agentic_pwndbg.bridge.pwn_heap import (
 from agentic_pwndbg.bridge.pwn_heap import _parse_chain_int as _parse_chain_int
 from agentic_pwndbg.bridge.pwn_heap import _read_mem_bytes as _read_mem_bytes
 from agentic_pwndbg.bridge.pwn_heap import (
+    _resolve_tcache_chunk_addr as _resolve_tcache_chunk_addr,
+)
+from agentic_pwndbg.bridge.pwn_heap import (
     _sanitize_symbolic_fallback_reason as _sanitize_symbolic_fallback_reason,
 )
 from agentic_pwndbg.bridge.pwn_heap import _serialize_bins_collection as _serialize_bins_collection

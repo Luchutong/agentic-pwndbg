@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import shutil
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -10,8 +11,9 @@ from pathlib import Path
 import pytest
 
 from agentic_pwndbg import protocol
+from agentic_pwndbg.server import elf_inspect
 from agentic_pwndbg.server.manager import SessionManager
-from agentic_pwndbg.server.session import discover_pwndbg_gdbinit
+from agentic_pwndbg.server.session import GdbSession, discover_pwndbg_gdbinit
 
 HAS_PWNDBG = discover_pwndbg_gdbinit() is not None
 
@@ -31,6 +33,120 @@ def manager() -> Iterator[SessionManager]:
         yield mgr
     finally:
         mgr.close_all()
+
+
+@pytest.fixture
+def custom_glibc(tmp_path: Path) -> tuple[Path, Path]:
+    target = BIN_DIR / "target_interactive"
+    libc = elf_inspect.check_glibc_compatibility(target)["selected_libc"]
+    loader = elf_inspect.inspect_elf_file(target)["interpreter"]
+    if not libc or not loader or not elf_inspect.is_dynamic_loader(loader):
+        pytest.skip("A host glibc and dynamic loader are required")
+    custom_dir = tmp_path / "glibc"
+    custom_dir.mkdir()
+    custom_libc = custom_dir / "libc-2.27.so"
+    custom_loader = custom_dir / Path(loader).name
+    shutil.copy2(libc, custom_libc)
+    shutil.copy2(loader, custom_loader)
+    return custom_libc, custom_loader
+
+
+def test_create_session_stages_custom_libc(
+    manager: SessionManager, custom_glibc: tuple[Path, Path],
+) -> None:
+    libc, loader = custom_glibc
+    started = manager.create_session(
+        binary=str(BIN_DIR / "target_interactive"),
+        libc_path=str(libc),
+        gdbinit_mode="plain_gdb",
+        auto_run=True,
+    )
+    assert started["ok"], started
+    sid = started["session_id"]
+    stage = manager.get_session(sid).scratch_dir / "libstage"
+    assert not (libc.parent / "libc.so.6").exists()
+    assert (stage / "libc.so.6").resolve() == libc
+    assert started["ld_path"] == str(loader)
+    assert started["glibc_compatibility"]["selected_libc"] == str(stage / "libc.so.6")
+    assert started["glibc_compatibility"]["applied"] is True
+    assert started["libc_override_applied"] is True
+    maps = Path(f"/proc/{started['inferior_pid']}/maps").read_text()
+    assert str(libc) in maps
+    manager.close_session(sid)
+    assert not stage.parent.exists()
+
+
+def test_failed_startup_cleans_up_staged_libc(
+    manager: SessionManager, custom_glibc: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    libc, loader = custom_glibc
+    staged = []
+
+    def fail_start(session: GdbSession) -> None:
+        stage = session.scratch_dir / "libstage" / "libc.so.6"
+        assert stage.resolve() == libc
+        staged.append(stage)
+        raise RuntimeError("simulated startup failure")
+
+    monkeypatch.setattr(GdbSession, "start", fail_start)
+    with pytest.raises(RuntimeError, match="simulated startup failure"):
+        manager.create_session(
+            binary=str(BIN_DIR / "target_interactive"), libc_path=str(libc), ld_path=str(loader),
+        )
+    assert staged and not staged[0].parent.parent.exists()
+
+
+@pytest.fixture(scope="module")
+def static_env_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    binary = tmp_path_factory.mktemp("env-probe") / "probe"
+    result = subprocess.run(
+        ["gcc", "-static", "-g", "-x", "c", "-o", str(binary), "-"],
+        input="""
+        #include <stdio.h>
+        #include <stdlib.h>
+
+        int main(int argc, char **argv) {
+            printf("argc=%d\\n", argc);
+            for (int i = 1; i < argc; ++i)
+                printf("arg=<%s>\\n", argv[i]);
+            printf("library=%s\\n", getenv("LD_LIBRARY_PATH"));
+            printf("marker=%s\\n", getenv("TEST_MARKER"));
+            return 0;
+        }
+        """,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if result.returncode:
+        pytest.skip(f"Static glibc linking is unavailable: {result.stderr}")
+    return binary
+
+
+@pytest.mark.parametrize("args", [["literal'quote"], ["two words", ""]])
+def test_inferior_loader_env_isolated_from_startup_shell(
+    manager: SessionManager, static_env_probe: Path, tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch, args: list[str],
+) -> None:
+    # The static inferior can run with this path, but a dynamic shell or env cannot.
+    bad_libs = tmp_path / "incompatible libs"
+    bad_libs.mkdir()
+    (bad_libs / "libc.so.6").write_text("invalid libc")
+    monkeypatch.setenv("SHELL", "/bin/sh")
+    started = manager.create_session(
+        binary=str(static_env_probe),
+        args=args,
+        env={"LD_LIBRARY_PATH": str(bad_libs), "TEST_MARKER": "inferior"},
+        gdbinit_mode="plain_gdb",
+        auto_run="run",
+    )
+    assert started["ok"], started
+    assert started["stop_reason"] == "exited"
+    assert base64.b64decode(started["stdout_b64"]).decode() == (
+        f"argc={len(args) + 1}\n"
+        + "".join(f"arg=<{arg}>\n" for arg in args)
+        + f"library={bad_libs}\nmarker=inferior\n"
+    )
 
 
 def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
@@ -116,7 +232,6 @@ def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
 
     miss = manager.io_interact(
         sid,
-        data="nope\n",
         expect_text="DEFINITELY_NEVER_PRINTED",
         expect_timeout_ms=400,
         auto_continue=True,
@@ -124,6 +239,7 @@ def test_v05_auto_run_until_stdin_debug_io_auto_continue_and_needs_continue(
     assert miss["ok"] is False
     assert miss["matched"] is False
     assert miss["timed_out"] is True
+    assert miss["error"]["code"] == protocol.ERR_TIMEOUT
 
 
 def test_v05_debug_scenario_send_expect_no_false_positive(manager: SessionManager) -> None:
@@ -167,14 +283,14 @@ def test_v05_debug_scenario_send_expect_no_false_positive(manager: SessionManage
         sid,
         [
             {"op": "restart", "start_action": "until_stdin"},
-            {"op": "send", "data": "gamma\n"},
             {"op": "expect", "text": "NEVER_SEEN_TOKEN", "timeout_ms": 400},
         ],
     )
     assert timeout_scen["ok"] is False
-    assert timeout_scen["results"][2]["ok"] is False
-    assert timeout_scen["results"][2]["matched"] is False
-    assert timeout_scen["results"][2]["timed_out"] is True
+    assert timeout_scen["results"][1]["ok"] is False
+    assert timeout_scen["results"][1]["matched"] is False
+    assert timeout_scen["results"][1]["timed_out"] is True
+    assert timeout_scen["results"][1]["error"]["code"] == protocol.ERR_TIMEOUT
 
 
 def test_v05_raw_memory_libc_build_id_and_heuristic_main_arena(manager: SessionManager) -> None:

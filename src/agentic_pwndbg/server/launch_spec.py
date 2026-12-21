@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,6 +48,41 @@ def _split_startup_breakpoints(
     return before_run, after_run
 
 
+def _resolve_library_path_for_cwd(library_path: str | None, cwd: str | None) -> str | None:
+    """Resolve relative entries in `library_path` against the inferior's `cwd`."""
+    if not library_path or not cwd:
+        return library_path
+    base = Path(cwd).expanduser()
+    resolved_parts: list[str] = []
+    for part in library_path.replace(";", ":").split(":"):
+        p = Path(part or ".").expanduser()
+        resolved_parts.append(str(p if p.is_absolute() else (base / p)))
+    return ":".join(resolved_parts)
+
+
+def _stage_libc(
+    libc: Path, library_path: str | None, staging_dir: Path, *, cwd: str | None = None
+) -> str:
+    eff_library_path = _resolve_library_path_for_cwd(library_path, cwd)
+    if eff_library_path:
+        first_dir = eff_library_path.replace(";", ":").split(":", 1)[0]
+        with suppress(OSError):
+            if os.path.samefile(Path(first_dir or ".").expanduser() / "libc.so.6", libc):
+                return eff_library_path
+
+    staging_dir.mkdir(parents=True, exist_ok=True)
+    names = ["libc.so.6"]
+    soname = elf_inspect._read_soname(libc)
+    if soname and soname not in ("libc.so.6", ".", "..") and "/" not in soname:
+        names.append(soname)
+    for name in names:
+        link = staging_dir / name
+        if link.is_symlink():
+            link.unlink()
+        link.symlink_to(libc)
+    return f"{staging_dir}:{eff_library_path or libc.parent}"
+
+
 def _resolve_launch_spec(
     *,
     binary: str | None,
@@ -55,28 +91,66 @@ def _resolve_launch_spec(
     library_path: str | None,
     libc_path: str | None,
     args: list[str] | None,
+    cwd: str | None = None,
+    staging_dir: Path | None = None,
 ) -> tuple[str | None, str | None, list[str], str | None, str | None, dict[str, Any] | None]:
     """Normalize direct launch vs dynamic-loader launch parameters (with auto loader matching).
 
     Returns `(launch_binary, resolved_target_binary, effective_args, effective_library_path, effective_ld_path, loader_match_info)`.
     """
     raw_args = list(args or [])
-    eff_lib_path = library_path
+    eff_lib_path = _resolve_library_path_for_cwd(library_path, cwd)
     eff_ld_path = ld_path
+    binary_is_loader = binary is not None and elf_inspect.is_dynamic_loader(binary)
     loader_match_info: dict[str, Any] | None = None
 
-    if libc_path and not eff_lib_path:
-        eff_lib_path = str(Path(libc_path).expanduser().resolve().parent)
+    resolved_libc = None
+    if libc_path and (staging_dir is not None or not eff_lib_path):
+        resolved_libc = Path(libc_path).expanduser().resolve()
+    if resolved_libc is not None and not eff_lib_path:
+        eff_lib_path = str(resolved_libc.parent)
 
     # Auto-match a compatible loader when user supplied `libc_path` or `library_path` without `ld_path`
-    if not eff_ld_path and (libc_path or eff_lib_path) and not (binary and elf_inspect.is_dynamic_loader(binary)):
+    if not eff_ld_path and not binary_is_loader:
         match_source = libc_path or eff_lib_path
         if match_source:
             loader_match_info = elf_inspect.find_matching_loader(match_source)
             if loader_match_info.get("ld_path"):
                 eff_ld_path = str(loader_match_info["ld_path"])
 
-    # Case 1: Explicit or auto-matched `ld_path` + (`target_binary` or `binary`)
+    # A loader passed as `binary` receives its options and target in `args`.
+    if binary_is_loader and not eff_ld_path:
+        extracted_target, target_args = elf_inspect.extract_loader_target(binary, raw_args)
+        real_target = target_binary or extracted_target
+        if staging_dir is not None and resolved_libc is not None and resolved_libc.is_file():
+            options_end = len(raw_args) - len(target_args) - 1 if extracted_target else len(raw_args)
+            path_option = slice(0, 0)
+            loader_lib_path = None
+            idx = 0
+            while idx < options_end:
+                option, equals, value = raw_args[idx].partition("=")
+                width = 2 if option in elf_inspect._LOADER_VALUE_OPTIONS and not equals else 1
+                if option == "--library-path" and idx + width <= options_end:
+                    path_option = slice(idx, idx + width)
+                    loader_lib_path = value if equals else raw_args[idx + 1]
+                idx += width
+            eff_lib_path = _stage_libc(
+                resolved_libc, library_path or loader_lib_path or eff_lib_path, staging_dir, cwd=cwd
+            )
+            raw_args[path_option] = ["--library-path", eff_lib_path]
+        elif not eff_lib_path:
+            for idx, arg in enumerate(raw_args):
+                if arg == "--library-path" and idx + 1 < len(raw_args):
+                    eff_lib_path = raw_args[idx + 1]
+                    break
+                if arg.startswith("--library-path="):
+                    eff_lib_path = arg.split("=", 1)[1]
+                    break
+        return binary, real_target, raw_args, eff_lib_path, binary, None
+
+    if staging_dir is not None and resolved_libc is not None and resolved_libc.is_file():
+        eff_lib_path = _stage_libc(resolved_libc, eff_lib_path, staging_dir, cwd=cwd)
+
     if eff_ld_path:
         real_target = target_binary or binary
         if not real_target:
@@ -88,21 +162,6 @@ def _resolve_launch_spec(
         loader_args.extend(raw_args)
         return eff_ld_path, real_target, loader_args, eff_lib_path, eff_ld_path, loader_match_info
 
-    # Case 2: User passed loader directly as `binary` with target inside `args`
-    if binary and elf_inspect.is_dynamic_loader(binary):
-        extracted_target, _ = elf_inspect.extract_loader_target(binary, raw_args)
-        real_target = target_binary or extracted_target
-        if not eff_lib_path:
-            for idx, arg in enumerate(raw_args):
-                if arg == "--library-path" and idx + 1 < len(raw_args):
-                    eff_lib_path = raw_args[idx + 1]
-                    break
-                if arg.startswith("--library-path="):
-                    eff_lib_path = arg.split("=", 1)[1]
-                    break
-        return binary, real_target, raw_args, eff_lib_path, binary, None
-
-    # Case 3: Normal direct binary launch (`target_binary` alone also works cleanly)
     effective_binary = binary or target_binary
     return effective_binary, effective_binary, raw_args, eff_lib_path, None, loader_match_info
 
@@ -251,6 +310,7 @@ def _build_startup_result(
         profile["target_elf"] = target_elf_info
 
     warnings: list[str] = []
+    libc_override_applied = metadata.libc_override_applied
     if requested_libc and not launched_via_loader:
         warnings.append(
             f"Custom libc/library_path ({requested_libc!r}) was NOT applied because no compatible "
@@ -263,7 +323,19 @@ def _build_startup_result(
             glibc_compat["warnings"] = list(glibc_compat.get("warnings") or []) + [warnings[-1]]
     elif requested_libc and glibc_compat is not None:
         glibc_compat = dict(glibc_compat)
-        glibc_compat["applied"] = True
+        if glibc_compat.get("loader_match") == "mismatch":
+            warnings.append(glibc_compat.get("loader_note") or elf_inspect._LOADER_MISMATCH_WARNING)
+        selected_libc = glibc_compat.get("selected_libc")
+        if metadata.libc_file and selected_libc:
+            with suppress(OSError):
+                if not os.path.samefile(metadata.libc_file, selected_libc):
+                    warnings.append(
+                        f"Requested libc_path {metadata.libc_file!r} was not resolved as "
+                        f"libc.so.6. The library search selected {selected_libc!r}."
+                    )
+        glibc_compat["applied"] = not warnings
+        if warnings:
+            libc_override_applied = False
 
     out: dict[str, Any] = {
         "ok": True,
@@ -274,6 +346,7 @@ def _build_startup_result(
         "launched_via_loader": launched_via_loader,
         "target_binary": metadata.target_binary,
         "inferior_tty": session.io.slave_path,
+        "inferior_tty_raw": session.io.is_raw(),
         "inferior_pid": init_res.get("inferior_pid"),
         "follow_fork_mode": init_res.get("follow_fork_mode", effective_follow_fork),
         "profile": profile,
@@ -289,8 +362,8 @@ def _build_startup_result(
         )
     if init_res.get("detach_on_fork") is not None:
         out["detach_on_fork"] = init_res["detach_on_fork"]
-    if metadata.libc_override_applied is not None:
-        out["libc_override_applied"] = metadata.libc_override_applied
+    if libc_override_applied is not None:
+        out["libc_override_applied"] = libc_override_applied
     if metadata.libc_file:
         out["libc_path"] = metadata.libc_file
     if metadata.libc_build_id:

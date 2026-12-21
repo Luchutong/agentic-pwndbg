@@ -439,6 +439,30 @@ def test_locate_main_arena_rejects_invalid_top_metadata(invalid):
     )
 
 
+@pytest.mark.parametrize(
+    ("version", "top_offset", "ptrsize", "endian"),
+    [
+        ("2.23", 0x58, 8, "little"),
+        ("2.27", 0x60, 8, "little"),
+        ("2.39", 0x60, 8, "little"),
+        ("2.39", 0x34, 4, "big"),
+        (None, 0x60, 8, "little"),
+    ],
+)
+def test_locate_main_arena_from_bin_sentinel_scan(version, top_offset, ptrsize, endian):
+    """bin_sentinel_scan must locate main_arena with exact alignment without malloc_hook or top_chunk_addr."""
+    memory = ArenaImage(top_offset, ptrsize=ptrsize, endian=endian)
+    # Deliberately omit both malloc_hook_addr and top_chunk_addr while unsortedbin is non-empty!
+    found = memory.locate(
+        glibc_version=version,
+        rw_segments=[(memory.rw_start, memory.rw_end)],
+        malloc_hook_addr=None,
+        top_chunk_addr=None,
+    )
+    assert found == memory.result("bin_sentinel_scan")
+
+
+
 def test_v053_symbolic_bins_strip_sentinel_and_zero_terminator(monkeypatch):
     """Symbolic bin serialization must strip only the exact circular-bin sentinel and trailing 0x0."""
     import importlib

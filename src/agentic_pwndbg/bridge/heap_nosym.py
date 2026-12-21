@@ -853,21 +853,58 @@ def locate_main_arena_nosym(
         }
 
     if malloc_hook_addr is not None:
-        hook_offsets = (0x10, 0x20, 0x08, 0x18, 0x28, 0x30, 0x40, *range(-0x40, 0, 8))
+        hook_offsets = (
+            0x10,
+            0x20,
+            0x08,
+            0x18,
+            0x28,
+            0x30,
+            0x40,
+            0x48,
+            0x50,
+            0x60,
+            *range(-0x60, 0, 8),
+        )
         for hook_offset in hook_offsets:
             candidate = malloc_hook_addr + hook_offset
             for top_offset, bins_offset in layouts:
                 if arena := _validate_arena(candidate, top_offset, bins_offset):
                     return {**arena, "method": "malloc_hook_anchor"}
 
-    if (
-        top_chunk_addr is None
-        or not heap_start <= top_chunk_addr < heap_end
-        or not 0 <= top_chunk_addr < 1 << (8 * ptrsize)
-    ):
-        return None
-    needle = top_chunk_addr.to_bytes(ptrsize, endian)
     block_size = 0x10000
+    if (
+        top_chunk_addr is not None
+        and heap_start <= top_chunk_addr < heap_end
+        and 0 <= top_chunk_addr < 1 << (8 * ptrsize)
+    ):
+        needle = top_chunk_addr.to_bytes(ptrsize, endian)
+        for start, end in rw_segments:
+            if not 0 < end - start <= 4 * 1024 * 1024:
+                continue
+            tail = b""
+            for addr in range(start, end, block_size):
+                block = _read(read_memory, addr, min(block_size, end - addr))
+                if block is None:
+                    tail = b""
+                    continue
+                data = tail + block
+                base = addr - len(tail)
+                index = data.find(needle)
+                while index != -1:
+                    slot = base + index
+                    if slot % ptrsize == 0:
+                        for top_offset, bins_offset in layouts:
+                            if arena := _validate_arena(slot - top_offset, top_offset, bins_offset):
+                                return {**arena, "method": "top_chunk_scan"}
+                    index = data.find(needle, index + 1)
+                # Preserve pointers that straddle a read boundary.
+                tail = data[-(ptrsize - 1) :]
+
+    # Fallback: scan RW segments for glibc's circular bin self-sentinel run
+    # (`fd == bk == slot_addr - 2 * ptrsize`), which requires neither __malloc_hook
+    # nor a pre-walked top chunk pointer.
+    checked_arenas: set[tuple[int, int]] = set()
     for start, end in rw_segments:
         if not 0 < end - start <= 4 * 1024 * 1024:
             continue
@@ -879,16 +916,57 @@ def locate_main_arena_nosym(
                 continue
             data = tail + block
             base = addr - len(tail)
-            index = data.find(needle)
-            while index != -1:
-                slot = base + index
-                if slot % ptrsize == 0:
+            first_off = (ptrsize - (base % ptrsize)) % ptrsize
+            limit_off = len(data) - alignment
+            for off in range(first_off, limit_off + 1, ptrsize):
+                slot_addr = base + off
+                expected = slot_addr - alignment
+                if int.from_bytes(data[off : off + ptrsize], endian) != expected:
+                    continue
+                if int.from_bytes(data[off + ptrsize : off + alignment], endian) != expected:
+                    continue
+                # Confirm a cluster of nearby empty circular bins before backtracking.
+                neighbor_hits = 0
+                for step_idx in range(1, 6):
+                    probe = slot_addr + step_idx * alignment
+                    heads = _read_header(read_memory, probe, ptrsize, endian)
+                    if heads == (probe - alignment, probe - alignment):
+                        neighbor_hits += 1
+                if neighbor_hits < 3:
+                    continue
+                # Collect all valid arena candidates for this bin cluster and prefer the
+                # one whose top chunk reaches heap_end (preventing +1 bin shift when
+                # unsortedbin is non-empty).
+                best_match: tuple[tuple[int, int, int], dict[str, Any]] | None = None
+                for bin_idx in range(126):
+                    bins_start = slot_addr - bin_idx * alignment
+                    if bins_start < start:
+                        break
                     for top_offset, bins_offset in layouts:
-                        if arena := _validate_arena(slot - top_offset, top_offset, bins_offset):
-                            return {**arena, "method": "top_chunk_scan"}
-                index = data.find(needle, index + 1)
-            # Preserve pointers that straddle a read boundary.
-            tail = data[-(ptrsize - 1) :]
+                        candidate = bins_start - bins_offset
+                        key = (candidate, top_offset)
+                        if key in checked_arenas:
+                            continue
+                        checked_arenas.add(key)
+                        arena = _validate_arena(candidate, top_offset, bins_offset)
+                        if arena is None:
+                            continue
+                        top_addr = int(arena["top_chunk"]["addr"], 16)
+                        top_size = int(arena["top_chunk"]["size"], 16)
+                        state_pair = _read_header(
+                            read_memory, candidate + top_offset, ptrsize, endian
+                        )
+                        last_rem = state_pair[1] if state_pair is not None else 0
+                        score = (
+                            1 if top_addr + top_size >= heap_end else 0,
+                            1 if last_rem != top_addr else 0,
+                            -candidate,
+                        )
+                        if best_match is None or score > best_match[0]:
+                            best_match = (score, arena)
+                if best_match is not None:
+                    return {**best_match[1], "method": "bin_sentinel_scan"}
+            tail = data[-(alignment - 1) :] if len(data) >= alignment - 1 else data
     return None
 
 

@@ -75,52 +75,55 @@ class SessionManager:
         main_arena_addr: str | None = None,
         auto_run: bool | str = False,
         auto_run_timeout_ms: int = 10000,
+        pty_raw: bool = True,
         session_id: str | None = None,
     ) -> dict[str, Any]:
-        (
-            launch_binary,
-            real_target,
-            eff_args,
-            eff_lib_path,
-            eff_ld_path,
-            loader_match_info,
-        ) = _resolve_launch_spec(
-            binary=binary,
-            target_binary=target_binary,
-            ld_path=ld_path,
-            library_path=library_path,
-            libc_path=libc_path,
-            args=args,
-        )
-
-        run_mode = _resolve_run_mode(mode, launch_binary=launch_binary, auto_run=auto_run)
-
         effective_follow_fork = follow_fork_mode or "parent"
         if effective_follow_fork not in ("parent", "child"):
             raise ValueError(
                 f"Unsupported follow_fork_mode: {effective_follow_fork!r} (expected 'parent' or 'child')"
             )
 
-        metadata = _inspect_launch_metadata(
-            launch_binary=launch_binary,
-            real_target=real_target,
-            cwd=cwd,
-            libc_path=libc_path,
-            library_path=library_path,
-            eff_lib_path=eff_lib_path,
-            eff_ld_path=eff_ld_path,
-        )
-        resolved_target = metadata.target_binary
-        auto_matched_debuginfo = metadata.auto_matched_debuginfo
-
-        session = GdbSession(
-            session_id=session_id,
-            gdb_binary=self._gdb_binary,
-            gdbinit_mode=gdbinit_mode,
-            pwndbg_path=pwndbg_path,
-        )
         registered = False
+        session = None
         try:
+            session = GdbSession(
+                session_id=session_id,
+                gdb_binary=self._gdb_binary,
+                gdbinit_mode=gdbinit_mode,
+                pwndbg_path=pwndbg_path,
+                pty_raw=pty_raw,
+            )
+            (
+                launch_binary,
+                real_target,
+                eff_args,
+                eff_lib_path,
+                eff_ld_path,
+                loader_match_info,
+            ) = _resolve_launch_spec(
+                binary=binary,
+                target_binary=target_binary,
+                ld_path=ld_path,
+                library_path=library_path,
+                libc_path=libc_path,
+                args=args,
+                cwd=cwd,
+                staging_dir=session.scratch_dir / "libstage",
+            )
+            run_mode = _resolve_run_mode(mode, launch_binary=launch_binary, auto_run=auto_run)
+            metadata = _inspect_launch_metadata(
+                launch_binary=launch_binary,
+                real_target=real_target,
+                cwd=cwd,
+                libc_path=libc_path,
+                library_path=library_path,
+                eff_lib_path=eff_lib_path,
+                eff_ld_path=eff_ld_path,
+            )
+            resolved_target = metadata.target_binary
+            auto_matched_debuginfo = metadata.auto_matched_debuginfo
+
             init_payload: dict[str, Any] = {
                 "mode": mode,
                 "binary": launch_binary,
@@ -166,6 +169,7 @@ class SessionManager:
                 "remote": remote,
                 "gdbinit_mode": gdbinit_mode,
                 "pwndbg_path": pwndbg_path,
+                "pty_raw": pty_raw,
                 "follow_fork_mode": effective_follow_fork,
                 "detach_on_fork": detach_on_fork,
                 "ignore_signals": list(ignore_signals) if ignore_signals else None,
@@ -240,6 +244,7 @@ class SessionManager:
                 initial_run = _run_initial_launch(
                     session, out, run_mode=run_mode, auto_run_timeout_ms=auto_run_timeout_ms
                 )
+                out["inferior_tty_raw"] = session.io.is_raw()
                 if deferred_breakpoints and initial_run.get("ok", True):
                     bp_res = session.call(
                         protocol.METHOD_BREAKPOINTS,
@@ -256,7 +261,7 @@ class SessionManager:
                 registered = True
             return out
         finally:
-            if not registered:
+            if session is not None and not registered:
                 session.close()
 
     @staticmethod
@@ -298,6 +303,7 @@ class SessionManager:
         auto_continue: bool | str = "auto",
         until_idle_ms: int | None = None,
         continue_timeout_ms: int = 5000,
+        raw_mode: bool | None = None,
     ) -> dict[str, Any]:
         """Unified PTY interaction with `auto_continue='auto'|True|False` and structured pause diagnostics."""
         return io_interact.io_interact(
@@ -314,6 +320,7 @@ class SessionManager:
             auto_continue=auto_continue,
             until_idle_ms=until_idle_ms,
             continue_timeout_ms=continue_timeout_ms,
+            raw_mode=raw_mode,
             _validate_patterns=self._validate_expect_patterns,
             _matches_expect=self._output_matches_expect,
         )

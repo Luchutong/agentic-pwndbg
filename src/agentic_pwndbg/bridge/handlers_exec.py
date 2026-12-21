@@ -17,6 +17,26 @@ if TYPE_CHECKING:
     from agentic_pwndbg.bridge.handlers import AsyncWaitToken
 
 
+_LOADER_ENV_VARS = frozenset(
+    {
+        "LD_LIBRARY_PATH",
+        "LD_PRELOAD",
+        "LD_AUDIT",
+        "LD_ORIGIN_PATH",
+        "LD_DYNAMIC_WEAK",
+        "LD_PROFILE",
+        "LD_USE_LOAD_BIAS",
+        "LD_HWCAP_MASK",
+        "GLIBC_TUNABLES",
+        "GCONV_PATH",
+    }
+)
+
+
+def _can_disable_startup_shell(args: list[Any]) -> bool:
+    return all(arg and not any(ch.isspace() for ch in arg) for arg in map(str, args))
+
+
 class ExecHandlersMixin:
     """Target lifecycle, execution, breakpoints, and checkpoints."""
 
@@ -96,13 +116,33 @@ class ExecHandlersMixin:
             gdb_bin = str(binary).replace("\\", "\\\\").replace(" ", "\\ ")
             gdb.execute(f"file {gdb_bin}", to_string=True)
 
-        if isinstance(env, dict):
-            for k, v in env.items():
-                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
-                    gdb.execute(f"set environment {k} = {v}", to_string=True)
+        valid_env = (
+            {str(k): v for k, v in env.items() if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))}
+            if isinstance(env, dict)
+            else {}
+        )
+        has_loader_env = any(key in _LOADER_ENV_VARS for key in valid_env)
+        use_shell = True
+        if mode == "launch" and has_loader_env:
+            use_shell = not _can_disable_startup_shell(args)
+            gdb.execute(f"set startup-with-shell {'on' if use_shell else 'off'}", to_string=True)
+            if use_shell:
+                # Let the shell and env start before setting variables that affect loading.
+                loader_assignments = [
+                    shlex.quote(f"{key}={valid_env.pop(key)}")
+                    for key in list(valid_env)
+                    if key in _LOADER_ENV_VARS
+                ]
+                wrapper = "/usr/bin/env " + " ".join(loader_assignments)
+                gdb.execute(f"set exec-wrapper {wrapper}", to_string=True)
+            else:
+                gdb.execute("unset exec-wrapper", to_string=True)
 
+        for k, v in valid_env.items():
+            gdb.execute(f"set environment {k} = {v}", to_string=True)
         if args:
-            arg_str = " ".join(shlex.quote(str(a)) for a in args)
+            # With no shell GDB splits on whitespace and passes quotes literally.
+            arg_str = " ".join(shlex.quote(str(a)) if use_shell else str(a) for a in args)
             gdb.execute(f"set args {arg_str}", to_string=True)
 
         attach_info: dict[str, Any] = {}

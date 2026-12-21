@@ -17,11 +17,31 @@ from agentic_pwndbg.bridge.addr import (
     parse_symbolic_base,
     resolve_address,
 )
+from agentic_pwndbg.bridge.pwn_symbols import is_libc_path
 from agentic_pwndbg.elf_reader import PT_LOAD, ElfFile
 from agentic_pwndbg.server.manager import SessionManager
 from agentic_pwndbg.server.session import GdbSession
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected"),
+    [
+        ("/usr/lib/libc.so.6", True),
+        ("libc-2.27.so", True),
+        ("libc_2.27.so", True),
+        ("libc6_2.27.so", True),
+        ("libc6-2.27.so.1 (deleted)", True),
+        ("libcrypt.so", False),
+        ("libcap.so.2", False),
+        ("libcidn.so.1", False),
+        ("libcurl.so.4", False),
+        ("libc-2.27.tar.gz", False),
+    ],
+)
+def test_is_libc_path(path: str, expected: bool) -> None:
+    assert is_libc_path(path) is expected
 
 
 @pytest.mark.parametrize(
@@ -519,3 +539,128 @@ def test_gdb_run_until_and_trace_with_module_symbols(manager: SessionManager) ->
     )
     assert trace["ok"] and trace["hit_count"] == 1, trace
     assert trace["hits"][0]["pc"] == puts
+
+
+def test_gdb_live_eval_tcache_and_main_arena_in_plain_gdb(manager: SessionManager) -> None:
+    """Real GDB session without pwndbg resolves libc!main_arena, libc!tcache, &main_arena, and &tcache."""
+    started = manager.create_session(
+        mode="launch",
+        binary=str(FIXTURES_DIR / "bin" / "target_heap"),
+        gdbinit_mode="plain_gdb",
+        breakpoints=[{"location": "heap_inspect_point"}],
+        auto_run="run",
+    )
+    assert started["ok"] is True, started
+    session = manager.get_session(started["session_id"])
+
+    summary = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "summary"})
+    tcache = session.call(protocol.METHOD_INSPECT_HEAP, {"view": "tcache"})
+    assert summary["ok"] and summary.get("main_arena"), summary
+    assert tcache["ok"] and tcache["tcache"]["found"], tcache
+
+    ev = session.call(
+        protocol.METHOD_EVAL_BATCH,
+        {
+            "expressions": [
+                "&main_arena",
+                "&tcache",
+                "tcache",
+                "libc!main_arena",
+                "libc!tcache",
+                "u64(libc!tcache)",
+                "heap!tcache",
+            ]
+        },
+    )
+    res = ev["results"]
+    assert all(entry["ok"] for entry in res.values()), ev
+    expected_arena = int(summary["main_arena"], 16)
+    expected_tcache = int(tcache["tcache"]["struct_addr"], 16)
+    assert res["libc!main_arena"]["value"] == expected_arena
+    assert res["heap!tcache"]["value"] == expected_tcache
+    # When libc debuginfo + libthread_db are present, libc!tcache is the TLS slot pointing to struct_addr;
+    # on stripped libc without TLS, it falls back directly to struct_addr.
+    assert (
+        res["libc!tcache"]["value"] == expected_tcache
+        or res["u64(libc!tcache)"]["value"] == expected_tcache
+    )
+
+
+def test_embedded_gdb_stripped_eval_and_tcache_fallbacks(
+    build_fixtures: None, tmp_path: Path
+) -> None:
+    """eval_batch and module!symbol resolve main_arena, tcache, and ELF exports when GDB symbols are absent."""
+    executable = FIXTURES_DIR / "bin" / "target_interactive"
+    _run_embedded_gdb(tmp_path, f"""\
+        from agentic_pwndbg.bridge import pwn_symbols
+
+        state = BridgeState()
+        state.target_binary = {str(executable)!r}
+        dispatcher = BridgeDispatcher(state)
+        bases = {{"pie": 0x400000, "libc": 0x70000000, "heap": 0x555555559000}}
+        libc_path = "/tmp/fake-stripped/libc-2.27.so"
+        mappings = [
+            {{"start": bases["libc"], "end": bases["libc"] + 0x20000, "base": bases["libc"], "offset": 0, "perms": "rw-p", "objfile": libc_path}},
+            {{"start": bases["heap"], "end": bases["heap"] + 0x21000, "base": bases["heap"], "offset": 0, "perms": "rw-p", "objfile": "[heap]"}},
+        ]
+        fake_arena = bases["libc"] + 0x1040
+        fake_tcache = bases["heap"] + 0x10
+        fake_hook = bases["libc"] + 0x1030
+
+        state.discovered_main_arena = (bases["libc"], fake_arena)
+        dispatcher._discover_tcache_struct_live = lambda _m: fake_tcache
+        pwn.get_vmmap = lambda: mappings
+        dispatcher._get_bases = lambda _m: bases
+
+        # 1. libc!main_arena, libc!tcache, heap!tcache all resolve cleanly
+        assert dispatcher._resolve_addr("libc!main_arena", mappings, bases) == fake_arena
+        assert dispatcher._resolve_addr("libc!tcache", mappings, bases) == fake_tcache
+        assert dispatcher._resolve_addr("heap!tcache+0x8", mappings, bases) == fake_tcache + 8
+
+        # 2. ThreadLocalSymbolError for `tcache` falls back to tcache_fallback, while `errno` still raises
+        orig_elf_sym = pwn.module_elf_symbol
+        def fake_elf_sym(name, elf, bias, start, end, *, module_key):
+            if name in ("tcache", "errno"):
+                raise pwn.ThreadLocalSymbolError(f"TLS {{name}}")
+            if name == "__malloc_hook":
+                return (fake_hook, "dynsym")
+            return None
+        pwn.module_elf_symbol = fake_elf_sym
+        pwn.module_tls_symbol = lambda name, path: None
+        try:
+            assert dispatcher._resolve_addr("libc!tcache", mappings, bases) == fake_tcache
+            try:
+                dispatcher._resolve_addr("libc!errno", mappings, bases)
+            except ValueError as exc:
+                assert "TLS errno" in str(exc)
+            else:
+                raise AssertionError("Non-tcache TLS symbol should still raise")
+
+            # 3. eval_batch fallback resolves &main_arena, &tcache, tcache, &__malloc_hook, and helpers
+            ev = dispatcher.handle_eval_batch({{"expressions": [
+                "&main_arena",
+                "&main_arena+0x60",
+                "&tcache",
+                "tcache",
+                "&__malloc_hook",
+                "sym('main_arena')",
+                "sym('tcache')",
+                "sym('__malloc_hook')",
+            ]}})
+            res = ev["results"]
+            assert res["&main_arena"]["ok"] and res["&main_arena"]["int"] == fake_arena
+            assert res["&main_arena+0x60"]["ok"] and res["&main_arena+0x60"]["int"] == fake_arena + 0x60
+            assert res["&tcache"]["ok"] and res["&tcache"]["int"] == fake_tcache
+            assert res["tcache"]["ok"] and res["tcache"]["int"] == fake_tcache
+            assert res["&__malloc_hook"]["ok"] and res["&__malloc_hook"]["int"] == fake_hook
+            assert res["sym('main_arena')"]["ok"] and res["sym('main_arena')"]["int"] == fake_arena
+            assert res["sym('tcache')"]["ok"] and res["sym('tcache')"]["int"] == fake_tcache
+            assert res["sym('__malloc_hook')"]["ok"] and res["sym('__malloc_hook')"]["int"] == fake_hook
+
+            # 4. inspect_layout(view="libc") includes heuristically discovered main_arena
+            libc_info = dispatcher.handle_inspect_layout({{"view": "libc"}})
+            assert libc_info["symbols"]["main_arena"]["addr"] == hex(fake_arena)
+            assert libc_info["symbols"]["main_arena"]["source"] == "heuristic_nosym"
+        finally:
+            pwn.module_elf_symbol = orig_elf_sym
+        """)

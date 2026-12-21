@@ -6,8 +6,10 @@ import base64
 import os
 import shutil
 import subprocess
+import termios
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +22,11 @@ from agentic_pwndbg.server.elf_inspect import (
     list_available_libcs,
 )
 from agentic_pwndbg.server.inferior_io import InferiorIO, format_escaped_preview
+from agentic_pwndbg.server.launch_spec import (
+    _build_startup_result,
+    _LaunchMetadata,
+    _resolve_launch_spec,
+)
 
 
 @pytest.fixture
@@ -45,6 +52,39 @@ def test_format_escaped_preview_keeps_complete_escapes():
     assert format_escaped_preview(b"a\xffb", max_chars=5) == "a\\xff"
     assert format_escaped_preview(b"a\xffb", max_chars=4) == "a"
     assert format_escaped_preview(b"a", max_chars=0) == ""
+
+
+@pytest.mark.parametrize("raw", [True, False])
+def test_pty_raw_mode_switch_and_repair(raw):
+    inferior = InferiorIO(raw=raw)
+    slave = os.open(inferior.slave_path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    try:
+        assert inferior.is_raw() is raw
+        assert inferior.set_raw(False) is False
+        cooked = termios.tcgetattr(slave)
+        assert cooked[3] & termios.ICANON
+        inferior.ensure_mode()
+        assert termios.tcgetattr(slave) == cooked
+
+        assert inferior.set_raw(True) is True
+        termios.tcsetattr(slave, termios.TCSANOW, cooked)
+        assert inferior.is_raw() is False
+        assert inferior.write("000304", encoding="hex") == 3
+        assert inferior.is_raw() is True
+        assert os.read(slave, 3) == b"\x00\x03\x04"
+
+        termios.tcsetattr(slave, termios.TCSANOW, cooked)
+        inferior.ensure_mode()
+        assert inferior.is_raw() is True
+        termios.tcsetattr(slave, termios.TCSANOW, cooked)
+        inferior.reset_cursor_and_drain()
+        assert inferior.is_raw() is True
+        assert inferior.set_raw(False) is False
+        assert termios.tcgetattr(slave) == cooked
+    finally:
+        os.close(slave)
+        inferior.close()
+    assert inferior.is_raw() is False
 
 
 def test_read_delta_preserves_raw_output(pty_output):
@@ -236,6 +276,102 @@ def test_dynamic_loader_matches_only_the_basename():
     assert is_dynamic_loader(Path("/usr/lib/ld-linux-x86-64.so.2"))
     assert is_dynamic_loader(Path("/tmp/ld-2.39.so"))
     assert not is_dynamic_loader(Path("/tmp/ld-2.39.so/app"))
+
+
+@pytest.mark.parametrize(
+    ("soname", "valid_alias"),
+    [("libcustom.so.6", True), ("../outside.so", False), ("libc.so.6", False), (None, False)],
+)
+def test_resolve_launch_spec_stages_missing_libc(tmp_path, monkeypatch, soname, valid_alias):
+    libc = tmp_path / "libc-2.27.so"
+    libc.touch()
+    other = tmp_path / "other"
+    other.mkdir()
+    other_libc = other / "libc.so.6"
+    other_libc.touch()
+    stage = tmp_path / "scratch" / "libstage"
+    stage.mkdir(parents=True)
+    (stage / "libc.so.6").symlink_to(other_libc)
+    monkeypatch.setattr(
+        elf_inspect,
+        "_run_tool",
+        lambda *_args: f" 0x000000000000000e (SONAME) Library soname: [{soname}]" if soname else None,
+    )
+
+    loader = "/lib64/ld-linux-x86-64.so.2"
+    search_path = f"{other}:{tmp_path}"
+    _, _, args, effective_path, _, _ = _resolve_launch_spec(
+        binary="/target", target_binary=None, ld_path=loader, library_path=search_path,
+        libc_path=str(libc), args=["argument"], staging_dir=stage,
+    )
+    assert effective_path == f"{stage}:{search_path}"
+    assert args == ["--library-path", effective_path, "/target", "argument"]
+    assert (stage / "libc.so.6").resolve() == libc
+    expected_names = {"libc.so.6", soname} if valid_alias else {"libc.so.6"}
+    assert {link.name for link in stage.iterdir()} == expected_names
+    assert all(link.is_symlink() and link.resolve() == libc for link in stage.iterdir())
+
+
+def test_resolve_launch_spec_uses_first_search_directory_and_loader_options(tmp_path):
+    libc = tmp_path / "libc-2.27.so"
+    libc.touch()
+    (tmp_path / "libc.so.6").symlink_to(libc)
+    loader = "/lib64/ld-linux-x86-64.so.2"
+    target_args = ["/target", "--library-path", "app-argument"]
+    stage = tmp_path / "libstage"
+    _, _, args, effective_path, _, _ = _resolve_launch_spec(
+        binary=loader, target_binary=None, ld_path=None, library_path=None, libc_path=str(libc),
+        args=[f"--library-path={tmp_path}", *target_args], staging_dir=stage,
+    )
+    assert effective_path == str(tmp_path)
+    assert args == ["--library-path", str(tmp_path), *target_args]
+    assert not stage.exists()
+
+
+@pytest.mark.parametrize(
+    ("loader_match", "same_libc", "applied"),
+    [("mismatch", True, False), ("exact", False, False), ("exact", True, True)],
+)
+def test_startup_result_reports_libc_override(loader_match, same_libc, applied, tmp_path, pty_output):
+    libc = tmp_path / "libc-2.27.so"
+    libc.touch()
+    selected_libc = tmp_path / "libc.so.6"
+    if same_libc:
+        selected_libc.symlink_to(libc)
+    else:
+        selected_libc.touch()
+    note = "libc release 2.27 and loader release 2.39 differ."
+    metadata = _LaunchMetadata(
+        target_binary="/target",
+        target_elf_info=None,
+        glibc_compat={
+            "selected_libc": str(selected_libc),
+            "loader_match": loader_match,
+            "loader_note": note if loader_match == "mismatch" else None,
+        },
+        libc_file=str(libc),
+        launched_via_loader=True,
+        libc_override_applied=True,
+        auto_matched_debuginfo=None,
+        libc_build_id=None,
+        ld_build_id=None,
+    )
+    session = SimpleNamespace(
+        io=pty_output[0], session_id="test", pwndbg_loaded=False, pwndbg_version=None,
+    )
+    result = _build_startup_result(
+        session, {}, metadata, gdbinit_mode="plain_gdb", effective_follow_fork="parent",
+        driver=None, requested_libc=str(libc), eff_ld_path=None, loader_match_info=None,
+    )
+    assert result["inferior_tty_raw"] is True
+    assert result["libc_override_applied"] is result["glibc_compatibility"]["applied"] is applied
+    if loader_match == "mismatch":
+        assert result["warnings"] == [note]
+    elif not same_libc:
+        assert str(libc) in result["warnings"][0]
+        assert "was not resolved as libc.so.6" in result["warnings"][0]
+    else:
+        assert "warnings" not in result
 
 
 @pytest.fixture(scope="module")

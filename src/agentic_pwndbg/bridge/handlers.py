@@ -359,38 +359,149 @@ class BridgeDispatcher(ExecHandlersMixin, HeapHandlersMixin, InspectHandlersMixi
         )
         return match[0] if match is not None else None
 
-    def _resolve_module_symbol(
-        self, module_key: str, symbol_name: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    def _discover_main_arena_live(
+        self,
+        mappings: list[dict[str, Any]],
+        bases: dict[str, int],
+        *,
+        bounds: tuple[int, int] | None = None,
     ) -> int | None:
-        path = self._module_path(module_key, mappings, bases)
-        if path is None:
-            return None
+        """Resolve `main_arena` from cache, explicit override, or live symbol-free heuristic."""
+        libc_base = bases.get("libc")
 
-        def resolve_main_arena(start: int, end: int) -> int | None:
-            discovered = self.state.discovered_main_arena
-            if (
-                discovered is not None
-                and discovered[0] == bases.get("libc", start)
-                and start <= discovered[1] < end
-            ):
-                return discovered[1]
-            configured = self.state.main_arena_addr_expr
-            if configured is None:
-                return None
+        def _in_bounds(addr: int) -> bool:
+            return bounds is None or (bounds[0] <= addr < bounds[1])
+
+        discovered = self.state.discovered_main_arena
+        if (
+            discovered is not None
+            and (libc_base is None or discovered[0] == libc_base)
+            and _in_bounds(discovered[1])
+        ):
+            return discovered[1]
+
+        configured = self.state.main_arena_addr_expr
+        if configured is not None:
             try:
-                # The configured expression cannot use main_arena to resolve itself.
                 addr = resolve_address(
                     configured,
                     bases,
                     _gdb_eval_int,
                     symbol_resolver=lambda module, name: (
                         self._resolve_module_symbol(module, name, mappings, bases)
-                        if name != "main_arena" else None
+                        if name != "main_arena"
+                        else None
                     ),
                 )
             except (gdb.error, TypeError, ValueError):
+                addr = None
+            if addr is not None and _in_bounds(addr):
+                return addr
+
+        if not fb.is_process_alive():
+            return None
+        libc_path = self._module_path("libc", mappings, bases)
+        if not libc_path or pwn.is_deleted_mapping(libc_path):
+            return None
+        heap_region = pwn._find_heap_region(mappings)
+        if heap_region is None:
+            return None
+        try:
+            from agentic_pwndbg.bridge import heap_nosym as nosym
+
+            arch_info = fb.get_arch_info()
+            ptrsize = int(arch_info["ptrsize"])
+            endian = str(arch_info["endian"])
+            glibc_ver = pwn._detect_glibc_version()
+            rw_segs, malloc_hook_addr = pwn._libc_rw_segments_and_malloc_hook()
+            walked = nosym.walk_heap_chunks(
+                pwn._read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                limit=256,
+                offset=0,
+                ptrsize=ptrsize,
+                endian=endian,
+                vma_starts=heap_region[2],
+            )
+            top_entry = next((c for c in reversed(walked["chunks"]) if c.get("is_top_chunk")), None)
+            top_chunk_int = int(top_entry["addr"], 16) if top_entry and top_entry.get("addr") else None
+            located = nosym.locate_main_arena_nosym(
+                pwn._read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                rw_segments=rw_segs,
+                glibc_version=glibc_ver,
+                malloc_hook_addr=malloc_hook_addr,
+                top_chunk_addr=top_chunk_int,
+                ptrsize=ptrsize,
+                endian=endian,
+            )
+            if located is None and top_chunk_int is not None:
+                located = nosym.locate_main_arena_nosym(
+                    pwn._read_mem_bytes,
+                    heap_region[0],
+                    heap_region[1],
+                    rw_segments=rw_segs,
+                    glibc_version=glibc_ver,
+                    malloc_hook_addr=malloc_hook_addr,
+                    top_chunk_addr=None,
+                    ptrsize=ptrsize,
+                    endian=endian,
+                )
+            if located is not None:
+                found = int(located["main_arena_int"])
+                if _in_bounds(found):
+                    if libc_base is not None:
+                        self.state.discovered_main_arena = (libc_base, found)
+                    return found
+        except Exception:
+            pass
+        return None
+
+    def _discover_tcache_struct_live(self, mappings: list[dict[str, Any]]) -> int | None:
+        """Resolve live `tcache_perthread_struct` address on `[heap]` without requiring TLS symbols."""
+        if not fb.is_process_alive():
+            return None
+        heap_region = pwn._find_heap_region(mappings)
+        if heap_region is None:
+            return None
+        try:
+            from agentic_pwndbg.bridge import heap_nosym as nosym
+
+            arch_info = fb.get_arch_info()
+            ptrsize = int(arch_info["ptrsize"])
+            endian = str(arch_info["endian"])
+            glibc_ver = pwn._detect_glibc_version()
+            if not nosym.has_tcache_support(glibc_ver):
                 return None
-            return addr if start <= addr < end else None
+            tcache_chunk = pwn._resolve_tcache_chunk_addr(heap_region, ptrsize)
+            if tcache_chunk is not None:
+                return tcache_chunk + 2 * ptrsize
+            layout = nosym.detect_tcache_struct(
+                pwn._read_mem_bytes,
+                heap_region[0],
+                heap_region[1],
+                glibc_version=glibc_ver,
+                ptrsize=ptrsize,
+                endian=endian,
+                vma_starts=heap_region[2],
+            )
+            if layout is not None and layout.get("struct_addr") is not None:
+                return int(layout["struct_addr"])
+        except Exception:
+            pass
+        return None
+
+    def _resolve_module_symbol(
+        self, module_key: str, symbol_name: str, mappings: list[dict[str, Any]], bases: dict[str, int]
+    ) -> int | None:
+        if module_key.lower() == "heap" and symbol_name == "tcache":
+            return self._discover_tcache_struct_live(mappings)
+
+        path = self._module_path(module_key, mappings, bases)
+        if path is None:
+            return None
 
         return pwn.resolve_module_symbol(
             module_key,
@@ -400,7 +511,10 @@ class BridgeDispatcher(ExecHandlersMixin, HeapHandlersMixin, InspectHandlersMixi
             local=self._has_local_module_files(),
             debug_path=self.state.libc_debuginfo_path,
             build_id=self.state.libc_debuginfo_build_id,
-            main_arena_fallback=resolve_main_arena,
+            main_arena_fallback=lambda start, end: self._discover_main_arena_live(
+                mappings, bases, bounds=(start, end)
+            ),
+            tcache_fallback=lambda: self._discover_tcache_struct_live(mappings),
         )
 
     def _resolve_addr(

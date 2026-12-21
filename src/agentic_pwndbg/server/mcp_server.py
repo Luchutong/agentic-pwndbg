@@ -173,6 +173,7 @@ def create_mcp_server(
         auto_run: AutoRunOption = "false",
         auto_run_timeout_ms: int = 10000,
         prebuild_gadget_index: bool = False,
+        pty_raw: bool = True,
     ) -> dict[str, Any]:
         res = await _run_tool(
             "debug_start",
@@ -208,6 +209,7 @@ def create_mcp_server(
                 main_arena_addr=main_arena_addr,
                 auto_run=auto_run,
                 auto_run_timeout_ms=auto_run_timeout_ms,
+                pty_raw=pty_raw,
             ),
         )
         if prebuild_gadget_index and isinstance(res, dict) and res.get("ok") and res.get("session_id"):
@@ -261,6 +263,7 @@ def create_mcp_server(
         auto_continue: AutoContinueOption = "auto",
         until_idle_ms: int | None = None,
         continue_timeout_ms: int = 5000,
+        raw_mode: bool | None = None,
     ) -> dict[str, Any]:
         effective_data = data if data is not None else (write_data if write_data is not None else send_data)
         return await _run_tool(
@@ -280,6 +283,7 @@ def create_mcp_server(
                 auto_continue=auto_continue,
                 until_idle_ms=until_idle_ms,
                 continue_timeout_ms=continue_timeout_ms,
+                raw_mode=raw_mode,
             ),
             session_id=session_id,
         )

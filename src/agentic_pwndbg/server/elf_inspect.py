@@ -35,6 +35,8 @@ _LOADER_SWITCHES = {
     "--version",
 }
 _NEEDED = re.compile(r"(?m)^\s*0x[0-9a-f]+\s+\(NEEDED\)\s+Shared library: \[([^\n]+)\]")
+_SONAME = re.compile(r"\(SONAME\)\s+Library soname: \[([^\n]+)\]")
+_LOADER_MISMATCH_WARNING = "Selected libc and dynamic loader are incompatible (loader_match='mismatch')."
 _VERSION_NAME = re.compile(r"\bName: (GLIBC_\d+(?:\.\d+)+)(?=\s|$)")
 _RELEASE_NUMBER = r"\d+\.\d+(?:\.\d+)?"
 _RELEASE_LABEL = rf"{_RELEASE_NUMBER}(?:-[a-zA-Z0-9.+~:-]+)?"
@@ -97,6 +99,11 @@ def _run_tool(*args: str | Path) -> str | None:
 def _header_fields(output: str) -> dict[str, str]:
     header = output.split("ELF Header:\n", 1)[-1].split("\n\n", 1)[0]
     return dict(re.findall(r"(?m)^[ \t]+([^:\n]+):[ \t]+([^\n]+)$", header))
+
+
+def _read_soname(path: Path) -> str | None:
+    match = _SONAME.search(_run_tool("readelf", "-d", "-W", path) or "")
+    return match[1] if match else None
 
 
 def _elf_identity(output: str) -> tuple[str, ...]:
@@ -240,7 +247,12 @@ def check_glibc_compatibility(
         if output is not None:
             provided = _max_glibc_version(output, "definition")
     result["libc_max_glibc"] = provided
-    result.update(_loader_report(libc_path, ld_path))
+    loader_report = _loader_report(libc_path, ld_path)
+    result.update(loader_report)
+    if loader_report.get("loader_match") == "mismatch":
+        warning = loader_report.get("loader_note") or _LOADER_MISMATCH_WARNING
+        if warning not in warnings:
+            warnings.append(warning)
 
     requirements = []
     pending = deque([(target, target_output)])

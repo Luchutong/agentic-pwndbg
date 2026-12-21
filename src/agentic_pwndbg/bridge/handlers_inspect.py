@@ -279,10 +279,98 @@ class InspectHandlersMixin:
                     debug_path=self.state.libc_debuginfo_path,
                     build_id=self.state.libc_debuginfo_build_id,
                     local=self._has_local_module_files(),
+                    main_arena_fallback=lambda start, end: self._discover_main_arena_live(
+                        mappings, bases, bounds=(start, end)
+                    ),
                 ),
             }
 
         raise ValueError(f"Unsupported inspect_layout view: {view!r}")
+
+    def _resolve_bare_stripped_symbol(
+        self,
+        sym_name: str,
+        mappings: list[dict[str, Any]],
+        bases: dict[str, int],
+        *,
+        allow_elf: bool = True,
+    ) -> tuple[int, str] | None:
+        """Resolve `main_arena`, `tcache`, or an exported ELF symbol when GDB debuginfo is missing."""
+        if sym_name == "main_arena":
+            addr = self._discover_main_arena_live(mappings, bases)
+            if addr is not None:
+                src = "explicit" if self.state.main_arena_addr_expr is not None else "heuristic_nosym"
+                return addr, src
+            return None
+        if sym_name == "tcache":
+            addr = self._discover_tcache_struct_live(mappings)
+            if addr is not None:
+                return addr, "heuristic_nosym"
+            return None
+        if allow_elf:
+            for mod in ("pie", "libc", "ld"):
+                try:
+                    addr = self._resolve_module_symbol(mod, sym_name, mappings, bases)
+                except (pwn.ThreadLocalSymbolError, ValueError, gdb.error):
+                    addr = None
+                if addr is not None:
+                    return addr, f"elf:{mod}"
+        return None
+
+    def _resolve_stripped_eval_expr(
+        self,
+        expr_s: str,
+        mappings: list[dict[str, Any]],
+        bases: dict[str, int],
+    ) -> dict[str, Any] | None:
+        """Fallback for `eval_batch` expressions like `&main_arena`, `&tcache`, or `&__malloc_hook`."""
+        m = re.fullmatch(
+            r"\s*(&)?\s*([A-Za-z_][A-Za-z0-9_]*)((?:\s*[+-]\s*(?:0[xX][0-9a-fA-F]+|[0-9]+))*)\s*",
+            expr_s,
+        )
+        if m is None:
+            return None
+        has_amp, sym_name, offsets_str = m.groups()
+        offset = sum(
+            (1 if sign == "+" else -1) * int(val, 16 if val.lower().startswith("0x") else 10)
+            for sign, val in re.findall(r"([+-])\s*(0[xX][0-9a-fA-F]+|[0-9]+)", offsets_str)
+        )
+        if sym_name in ("main_arena", "tcache"):
+            resolved = self._resolve_bare_stripped_symbol(
+                sym_name, mappings, bases, allow_elf=False
+            )
+            if resolved is None:
+                return None
+            base_addr, source = resolved
+            final_addr = base_addr + offset
+            out: dict[str, Any] = {
+                "ok": True,
+                "type": "tcache_perthread_struct *" if sym_name == "tcache" else "void *",
+                "value": hex(final_addr),
+                "int": final_addr,
+                "hex": hex(final_addr),
+                "source": source,
+            }
+            if sym_name == "tcache":
+                out["note"] = "Resolved heap tcache_perthread_struct address via symbol-free heap scan."
+            return out
+        if has_amp:
+            resolved = self._resolve_bare_stripped_symbol(
+                sym_name, mappings, bases, allow_elf=True
+            )
+            if resolved is None:
+                return None
+            base_addr, source = resolved
+            final_addr = base_addr + offset
+            return {
+                "ok": True,
+                "type": "void *",
+                "value": hex(final_addr),
+                "int": final_addr,
+                "hex": hex(final_addr),
+                "source": source,
+            }
+        return None
 
     def _eval_helper_expr(
         self, expr: str, mappings: list[dict[str, Any]], bases: dict[str, int]
@@ -321,7 +409,13 @@ class InspectHandlersMixin:
         def sym(name: str) -> int:
             if parse_module_symbol(name):
                 return self._resolve_addr(name, mappings, bases)
-            return handlers._gdb_eval_int(f"&{name}")
+            try:
+                return handlers._gdb_eval_int(f"&{name}")
+            except Exception:
+                resolved = self._resolve_bare_stripped_symbol(name, mappings, bases, allow_elf=True)
+                if resolved is not None:
+                    return resolved[0]
+                raise
 
         def u64(addr: Any) -> int:
             a = _to_addr(addr)
@@ -423,6 +517,11 @@ class InspectHandlersMixin:
                     addr = handlers._gdb_eval_int(f"&{key}")
                     return _SymArrayProxy(key, addr)
                 except Exception as exc:
+                    resolved = self._resolve_bare_stripped_symbol(
+                        key, mappings, bases, allow_elf=True
+                    )
+                    if resolved is not None:
+                        return _SymArrayProxy(key, resolved[0])
                     if key in ("pie", "target_pie", "libc", "ld", "loader", "heap", "stack") and key in bases:
                         return bases[key]
                     raise NameError(f"Unknown symbol or variable: {key!r}") from exc
@@ -525,6 +624,13 @@ class InspectHandlersMixin:
                         "value": handlers._format_gdb_value(val, max_depth=max_depth, max_elements=max_elements),
                     }
                 except Exception as exc:
+                    try:
+                        fallback_res = self._resolve_stripped_eval_expr(expr_s, mappings, bases)
+                    except Exception:
+                        fallback_res = None
+                    if fallback_res is not None:
+                        results[expr_s] = fallback_res
+                        continue
                     err_msg = str(exc)
                     if "has unknown type" in err_msg:
                         # Auto-resolve `sym[idx]` as pointer array when enabled, or emit direct cast hint

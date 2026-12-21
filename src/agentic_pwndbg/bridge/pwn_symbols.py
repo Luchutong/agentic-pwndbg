@@ -101,7 +101,8 @@ def get_got_plt(limit: int = 60, name_filter: str | None = None) -> dict[str, An
 
 
 def is_libc_path(path: str) -> bool:
-    return os.path.basename(path).lower().startswith(("libc.so", "libc-"))
+    name = os.path.basename(path).lower()
+    return re.match(r"libc(?:\.so|6?[-_].+\.so)", name) is not None
 
 
 def is_loader_path(path: str) -> bool:
@@ -274,6 +275,7 @@ def resolve_module_symbol(
     debug_path: str | None = None,
     build_id: str | None = None,
     main_arena_fallback: Callable[[int, int], int | None] | None = None,
+    tcache_fallback: Callable[[], int | None] | None = None,
 ) -> int | None:
     """Resolve a symbol within a mapped objfile and its associated debuginfo."""
     from agentic_pwndbg.bridge import pwndbg_adapter as pwn
@@ -303,11 +305,17 @@ def resolve_module_symbol(
         addr = pwn.module_tls_symbol(symbol_name, path)
         if addr is not None:
             return addr
+        if libc and symbol_name == "tcache" and tcache_fallback is not None:
+            if (tc_addr := tcache_fallback()) is not None:
+                return tc_addr
         raise
 
     if libc and symbol_name == "main_arena" and main_arena_fallback is not None:
         if (addr := main_arena_fallback(start, end)) is not None:
             return addr
+    if libc and symbol_name == "tcache" and tcache_fallback is not None:
+        if (tc_addr := tcache_fallback()) is not None:
+            return tc_addr
     return pwn.module_gdb_symbol(symbol_name, start, end)
 
 
@@ -317,6 +325,7 @@ def get_libc_info(
     debug_path: str | None = None,
     build_id: str | None = None,
     local: bool | None = None,
+    main_arena_fallback: Callable[[int, int], int | None] | None = None,
 ) -> dict[str, Any]:
     """Return structured info about the loaded libc (path, version, base, key symbols).
 
@@ -374,6 +383,18 @@ def get_libc_info(
             if name in key_symbols:
                 resolution_parts.add("elf" if match is not None else source)
             symbols[name] = {"addr": hex(addr), "offset": hex(addr - libc_base), "source": source}
+
+        if "main_arena" not in symbols and main_arena_fallback is not None:
+            try:
+                ma_addr = main_arena_fallback(start, end)
+            except Exception:
+                ma_addr = None
+            if ma_addr is not None and start <= ma_addr < end:
+                symbols["main_arena"] = {
+                    "addr": hex(ma_addr),
+                    "offset": hex(ma_addr - libc_base),
+                    "source": "heuristic_nosym",
+                }
 
         if pwn.fb.is_process_alive():
             try:

@@ -50,9 +50,9 @@ def _format_output(data: bytes, offset: int, truncated: bool) -> dict[str, Any]:
 
 
 class InferiorIO:
-    """Manage raw PTY I/O with a bounded buffer and one read cursor."""
+    """Manage PTY I/O with a bounded buffer and one read cursor."""
 
-    def __init__(self, max_buffer_bytes: int = 512 * 1024) -> None:
+    def __init__(self, max_buffer_bytes: int = 512 * 1024, *, raw: bool = True) -> None:
         if max_buffer_bytes <= 0:
             raise ValueError("max_buffer_bytes must be positive")
 
@@ -63,10 +63,13 @@ class InferiorIO:
         self._condition = threading.Condition()
         self._closed = threading.Event()
         self._reader_stopped = False
-        self._write_lock = threading.Lock()
+        self._write_lock = threading.RLock()
         self._master_fd, self._slave_fd = pty.openpty()
         try:
-            tty.setraw(self._slave_fd)
+            self._cooked_attrs = termios.tcgetattr(self._slave_fd)
+            self._raw = bool(raw)
+            if self._raw:
+                tty.setraw(self._slave_fd, termios.TCSANOW)
             os.set_blocking(self._master_fd, False)
             self._slave_path = os.ttyname(self._slave_fd)
             self._reader = threading.Thread(target=self._read_output, daemon=True)
@@ -79,6 +82,49 @@ class InferiorIO:
     @property
     def slave_path(self) -> str:
         return self._slave_path
+
+    def is_raw(self) -> bool:
+        """Check the slave's live terminal mode (including byte-transform flags)."""
+        with self._write_lock:
+            if self._closed.is_set():
+                return False
+            try:
+                attrs = termios.tcgetattr(self._slave_fd)
+            except (OSError, termios.error):
+                return False
+            iflag_mask = (
+                termios.BRKINT
+                | termios.ICRNL
+                | termios.INLCR
+                | termios.IGNCR
+                | termios.INPCK
+                | termios.ISTRIP
+                | termios.IXON
+            )
+            lflag_mask = termios.ICANON | termios.ECHO | termios.ISIG | termios.IEXTEN
+            return not bool(
+                (attrs[0] & iflag_mask)
+                or (attrs[1] & termios.OPOST)
+                or (attrs[3] & lflag_mask)
+            )
+
+    def set_raw(self, enabled: bool) -> bool:
+        """Select raw mode or restore the original terminal settings."""
+        with self._write_lock:
+            if self._closed.is_set():
+                raise ValueError("PTY is closed")
+            self._raw = bool(enabled)
+            if self._raw:
+                tty.setraw(self._slave_fd, termios.TCSANOW)
+            else:
+                termios.tcsetattr(self._slave_fd, termios.TCSANOW, self._cooked_attrs)
+            return self.is_raw()
+
+    def ensure_mode(self) -> None:
+        """Restore requested raw mode if the inferior or GDB reset the terminal."""
+        with self._write_lock:
+            if self._raw and not self._closed.is_set() and not self.is_raw():
+                tty.setraw(self._slave_fd, termios.TCSANOW)
 
     def _read_output(self) -> None:
         try:
@@ -132,6 +178,7 @@ class InferiorIO:
         with self._write_lock, memoryview(decoded) as pending:
             if self._closed.is_set():
                 raise ValueError("PTY is closed")
+            self.ensure_mode()
             written = 0
             while written < len(pending):
                 if self._closed.is_set():
@@ -185,6 +232,7 @@ class InferiorIO:
 
     def reset_cursor_and_drain(self) -> int:
         """Discard buffered unread bytes and return the number discarded."""
+        self.ensure_mode()
         with self._condition:
             end = self._buffer_offset + len(self._buffer)
             drained = end - max(self._read_cursor, self._buffer_offset)
