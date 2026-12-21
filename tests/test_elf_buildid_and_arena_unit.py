@@ -445,6 +445,8 @@ def test_locate_main_arena_rejects_invalid_top_metadata(invalid):
         ("2.23", 0x58, 8, "little"),
         ("2.27", 0x60, 8, "little"),
         ("2.39", 0x60, 8, "little"),
+        ("2.43", 0x08, 8, "little"),
+        ("2.43", 0x08, 4, "little"),
         ("2.39", 0x34, 4, "big"),
         (None, 0x60, 8, "little"),
     ],
@@ -460,6 +462,19 @@ def test_locate_main_arena_from_bin_sentinel_scan(version, top_offset, ptrsize, 
         top_chunk_addr=None,
     )
     assert found == memory.result("bin_sentinel_scan")
+    if version == "2.43":
+        bins = heap_nosym.inspect_arena_bins(
+            memory.read,
+            found["main_arena_int"],
+            glibc_version="2.43",
+            ptrsize=ptrsize,
+            endian=endian,
+        )
+        assert bins["top_chunk"] == found["top_chunk"]
+        assert bins["bins"]["fastbins"] == {}
+        assert bins["bins"]["unsortedbin"] == {
+            "all": {"fd_chain": [hex(memory.unsorted)], "bk_chain": [hex(memory.unsorted)]}
+        }
 
 
 

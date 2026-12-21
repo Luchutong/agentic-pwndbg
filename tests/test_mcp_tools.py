@@ -72,11 +72,33 @@ def _free_port() -> int:
 
 
 @pytest.mark.asyncio
-async def test_mcp_debug_io_switches_pty_mode_and_preserves_binary_input() -> None:
+async def test_mcp_debug_io_switches_pty_mode_and_preserves_binary_input(tmp_path: Path) -> None:
+    echo_bin = tmp_path / "raw_echo"
+    subprocess.run(
+        ["gcc", "-g", "-x", "c", "-o", str(echo_bin), "-"],
+        input="""
+        #include <unistd.h>
+        int main(void) {
+            unsigned char buf[64];
+            ssize_t n;
+            while ((n = read(0, buf, sizeof(buf))) > 0) {
+                ssize_t off = 0;
+                while (off < n) {
+                    ssize_t w = write(1, buf + off, (size_t)(n - off));
+                    if (w <= 0) return 1;
+                    off += w;
+                }
+            }
+            return 0;
+        }
+        """,
+        text=True,
+        check=True,
+    )
     mcp, mgr = create_mcp_server()
     try:
         started = _extract_tool_json(await mcp.call_tool("debug_start", {
-            "binary": "/bin/cat",
+            "binary": str(echo_bin),
             "gdbinit_mode": "plain_gdb",
             "auto_run": "until_stdin",
             "pty_raw": False,

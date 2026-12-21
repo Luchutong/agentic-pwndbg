@@ -34,7 +34,10 @@ _LOADER_ENV_VARS = frozenset(
 
 
 def _can_disable_startup_shell(args: list[Any]) -> bool:
-    return all(arg and not any(ch.isspace() for ch in arg) for arg in map(str, args))
+    return all(
+        arg and not any(ch.isspace() or ch in ("'", '"', "\\") for ch in arg)
+        for arg in map(str, args)
+    )
 
 
 class ExecHandlersMixin:

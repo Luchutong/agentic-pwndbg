@@ -778,10 +778,14 @@ def _walk_bin_chain(
     return chain
 
 
-def _arena_offsets(state_offset: int, ptrsize: int) -> tuple[int, int, int]:
-    fastbins_offset = (state_offset + ptrsize - 1) // ptrsize * ptrsize
-    top_offset = fastbins_offset + 10 * ptrsize
-    return fastbins_offset, top_offset, top_offset + 2 * ptrsize
+def _arena_offsets(
+    state_offset: int, ptrsize: int, *, has_fastbins: bool = True
+) -> tuple[int | None, int, int]:
+    aligned = (state_offset + ptrsize - 1) // ptrsize * ptrsize
+    if not has_fastbins:
+        return None, aligned, aligned + 2 * ptrsize
+    top_offset = aligned + 10 * ptrsize
+    return aligned, top_offset, top_offset + 2 * ptrsize
 
 
 def locate_main_arena_nosym(
@@ -805,9 +809,19 @@ def locate_main_arena_nosym(
         return None
     version = parse_glibc_minor(glibc_version)
     alignment = 2 * ptrsize
-    # have_fastchunks follows the two ints in glibc 2.27 and later.
-    state_offsets = (12, 8) if version is None else (12 if version >= (2, 27) else 8,)
-    layouts = [_arena_offsets(state_offset, ptrsize)[1:] for state_offset in state_offsets]
+    # glibc >= 2.43 removed fastbinsY[10] and have_fastchunks, placing `top` right after mutex+flags (offset 8).
+    # glibc 2.27..2.42 has mutex+flags+have_fastchunks (12 bytes) before fastbinsY[10]; < 2.27 has 8 bytes.
+    if version is not None and version >= (2, 43):
+        layouts = [_arena_offsets(8, ptrsize, has_fastbins=False)[1:]]
+    elif version is None:
+        layouts = [
+            _arena_offsets(12, ptrsize)[1:],
+            _arena_offsets(8, ptrsize)[1:],
+            _arena_offsets(8, ptrsize, has_fastbins=False)[1:],
+        ]
+    else:
+        state_offset = 12 if version >= (2, 27) else 8
+        layouts = [_arena_offsets(state_offset, ptrsize)[1:]]
 
     def _validate_arena(
         candidate_arena: int, top_offset: int, bins_offset: int
@@ -983,10 +997,13 @@ def inspect_arena_bins(
     """Read main_arena metadata using the ptmalloc layout for the given glibc version."""
     version = parse_glibc_minor(glibc_version)
     alignment = 2 * ptrsize
-    # have_fastchunks follows the two ints in glibc 2.27 and later.
-    state_offset = 12 if version is None or version >= (2, 27) else 8
-    fastbins_offset, top_offset, bins_offset = _arena_offsets(state_offset, ptrsize)
-    fastbins_addr = main_arena_addr + fastbins_offset
+    has_fastbins = version is None or version < (2, 43)
+    # glibc >= 2.43 removed fastbinsY and have_fastchunks; 2.27..2.42 have have_fastchunks after mutex+flags.
+    state_offset = 8 if not has_fastbins else (12 if version is None or version >= (2, 27) else 8)
+    fastbins_offset, top_offset, bins_offset = _arena_offsets(
+        state_offset, ptrsize, has_fastbins=has_fastbins
+    )
+    fastbins_addr = (main_arena_addr + fastbins_offset) if fastbins_offset is not None else None
     top_addr_slot = main_arena_addr + top_offset
     bins_addr = main_arena_addr + bins_offset
     bins: dict[str, dict[str, Any]] = {name: {} for name in ARENA_BIN_TYPES}
@@ -1000,7 +1017,7 @@ def inspect_arena_bins(
         else None
     )
 
-    if "fastbins" in requested:
+    if "fastbins" in requested and fastbins_addr is not None:
         safe_linking = version is not None and version >= (2, 32)
         for idx in range(10):
             slot = _read(read_memory, fastbins_addr + idx * ptrsize, ptrsize)

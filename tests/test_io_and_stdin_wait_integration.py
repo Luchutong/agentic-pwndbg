@@ -123,7 +123,7 @@ def static_env_probe(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return binary
 
 
-@pytest.mark.parametrize("args", [["literal'quote"], ["two words", ""]])
+@pytest.mark.parametrize("args", [["plain_arg"], ["literal'quote"], ["two words", ""]])
 def test_inferior_loader_env_isolated_from_startup_shell(
     manager: SessionManager, static_env_probe: Path, tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch, args: list[str],
