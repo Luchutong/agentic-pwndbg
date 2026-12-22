@@ -15,8 +15,8 @@ This guide covers installing the `apwn` (`agentic-pwndbg`) CLI + on-demand local
 gdb --version
 gdb -nx -batch -ex "python import sys; print(sys.version)"
 
-# 2. uv >= 0.5 (required)
-uv --version
+# 2. One Python package installer: uv >= 0.5 (recommended), pipx, or python3 -m pip
+uv --version || pipx --version || python3 -m pip --version
 
 # 3. Optional C compiler (needed only for running the test suite)
 gcc --version
@@ -43,67 +43,96 @@ If `pwndbg` is not installed, `apwn` still works via its plain-GDB fallback (`--
 
 ## 2. Install `apwn`
 
-### Option A: Editable local checkout (`uv sync`)
+### Option A: Global CLI install directly from GitHub (recommended)
+
+Install `apwn` onto your `PATH` so any agent can invoke `apwn` from any working directory without cloning the repository:
+
+```bash
+# With uv (recommended)
+uv tool install git+https://github.com/Luchutong/agentic-pwndbg.git
+
+# Or with pipx
+pipx install git+https://github.com/Luchutong/agentic-pwndbg.git
+
+# Or inside a dedicated Python 3.11+ venv (works on PEP 668 distros such as Ubuntu 24.04+)
+python3 -m venv ~/.local/share/apwn-venv
+~/.local/share/apwn-venv/bin/pip install git+https://github.com/Luchutong/agentic-pwndbg.git
+export PATH="$HOME/.local/share/apwn-venv/bin:$PATH"
+
+apwn check-env
+```
+
+### Option B: Editable local checkout (for development / testing)
 
 ```bash
 git clone https://github.com/Luchutong/agentic-pwndbg.git
 cd agentic-pwndbg
 uv sync --extra dev
 uv run apwn check-env
-```
-
-### Option B: Global CLI install (`uv tool install`)
-
-Install `apwn` onto your `PATH` so any agent can invoke `apwn` from any working directory without `uv --directory ...`:
-
-```bash
-uv tool install --editable /abs/path/to/agentic-pwndbg
-# Or directly from GitHub:
-# uv tool install git+https://github.com/Luchutong/agentic-pwndbg.git
-
-apwn check-env
+# Optional: expose editable checkout globally on PATH
+# uv tool install --editable "$PWD"
 ```
 
 Expected `check-env` output (exit code `0`):
 
 ```json
 {
+  "ok": true,
   "version": "0.8.0",
   "python": "3.12.3",
   "gdb_path": "/usr/bin/gdb",
   "gdb_version": "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1",
   "pwndbg_gdbinit": "/home/<user>/pwndbg/gdbinit.py",
-  "bridge_entry": "/abs/path/to/agentic-pwndbg/src/agentic_pwndbg/bridge/entry.py",
-  "bridge_exists": true
+  "bridge_entry": "/abs/path/to/agentic_pwndbg/bridge/entry.py",
+  "bridge_exists": true,
+  "skill_source": "/abs/path/to/agentic_pwndbg/_bundled_skill/agentic-pwndbg",
+  "skill_exists": true
 }
 ```
 
 Pass criteria:
 - `gdb_path` is non-null
 - `bridge_exists` is `true`
-- `pwndbg_gdbinit` is non-null if you expect pwndbg features (otherwise set `PWNDBG_PATH=/path/to/pwndbg`)
+- `skill_exists` is `true`
+- `pwndbg_gdbinit` is non-null if you expect pwndbg features (otherwise `apwn` automatically falls back to plain GDB, or set `PWNDBG_PATH=/path/to/pwndbg`)
 
 ---
 
 ## 3. Install the Agent Workflow Skill
 
-This repository bundles an agent-neutral workflow skill at [`skills/agentic-pwndbg/`](skills/agentic-pwndbg/SKILL.md) (with templates in [`references/patterns.md`](skills/agentic-pwndbg/references/patterns.md)). It teaches AI agents how to use `apwn` for early exploration, when to switch to a Python driver + `apwn start --driver ...`, and when to converge to a standalone script.
+This repository bundles an agent-neutral workflow skill at [`skills/agentic-pwndbg/`](skills/agentic-pwndbg/SKILL.md) (with templates in [`references/patterns.md`](skills/agentic-pwndbg/references/patterns.md)), and also packages it inside the installed wheel so `apwn install-skill` works without a git checkout.
 
-Copy `skills/agentic-pwndbg` into your agent's skill directory:
+### Recommended: install via `apwn install-skill`
 
 ```bash
-# Claude Code
+# Claude Code (~/.claude/skills/agentic-pwndbg)
+apwn install-skill --target claude
+
+# Codex CLI (~/.codex/skills/agentic-pwndbg)
+apwn install-skill --target codex
+
+# Antigravity (~/.gemini/antigravity/skills/agentic-pwndbg)
+apwn install-skill --target antigravity
+
+# Or install to all three (pass --force to update an existing copy)
+apwn install-skill --target all
+
+# Or install into a custom project/workspace skills directory
+apwn install-skill --dest ./.claude/skills
+```
+
+### Alternative: manual copy from a cloned checkout
+
+```bash
 mkdir -p ~/.claude/skills
 cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.claude/skills/
-
-# Codex CLI
-mkdir -p ~/.codex/skills
-cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.codex/skills/
-
-# Antigravity (global)
-mkdir -p ~/.gemini/config/skills
-cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.gemini/config/skills/
 ```
+
+### Prompt template for another AI agent
+
+If you hand this repository URL to another coding agent, a single instruction is enough:
+
+> Install `agentic-pwndbg` from `https://github.com/Luchutong/agentic-pwndbg.git` using `uv tool install` (or `pipx`/`pip`), verify the environment with `apwn check-env`, and install the workflow skill for this agent via `apwn install-skill --target <claude|codex|antigravity>`.
 
 ---
 

@@ -79,8 +79,92 @@ def test_skill_bundle_structure_and_frontmatter() -> None:
     assert "description:" in frontmatter
     assert len(text.splitlines()) < 260
     assert "apwn " in body
+    assert "command -v apwn" in body
     for legacy_tool in ("debug_start", "inspect_heap", "debug_io", "debug_scenario"):
         assert legacy_tool not in body
+
+
+def test_cli_install_skill_targets_dest_and_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentic_pwndbg import cli as cli_mod
+
+    uncreated_runtime = tmp_path / "never_created_runtime"
+
+    # 1. Missing --target/--dest returns structured invalid_request error
+    rc, err = _run_apwn("install-skill", runtime_dir=uncreated_runtime)
+    assert rc == 1 and err["ok"] is False
+    assert err["error"]["code"] == protocol.ERR_INVALID_REQUEST
+    assert not uncreated_runtime.exists()
+
+    # 2. Custom --dest always installs under <dest>/agentic-pwndbg (even if <dest> is named agentic-pwndbg)
+    named_parent = tmp_path / "agentic-pwndbg"
+    named_parent.mkdir()
+    checkout_sentinel = named_parent / "keep_repo_file.txt"
+    checkout_sentinel.write_text("do-not-delete", encoding="utf-8")
+    rc, res = _run_apwn(
+        "install-skill", "--dest", str(named_parent), "--force", runtime_dir=uncreated_runtime
+    )
+    assert rc == 0 and res["ok"] is True
+    installed_dir = named_parent / "agentic-pwndbg"
+    assert checkout_sentinel.read_text(encoding="utf-8") == "do-not-delete"
+    assert not installed_dir.is_symlink()
+    assert (installed_dir / "SKILL.md").is_file()
+    assert (installed_dir / "references" / "patterns.md").is_file()
+    assert "SKILL.md" in res["files"]
+    assert "references/patterns.md" in res["files"]
+    assert not uncreated_runtime.exists()
+
+    # 3. Refuses overwrite without --force; succeeds with --force (staged replacement)
+    marker = installed_dir / "custom_note.txt"
+    marker.write_text("keep", encoding="utf-8")
+    rc, clash = _run_apwn("install-skill", "--dest", str(named_parent), runtime_dir=uncreated_runtime)
+    assert rc == 1 and clash["ok"] is False
+    assert "--force" in clash["error"]["message"]
+    assert marker.is_file()
+
+    rc, forced = _run_apwn(
+        "install-skill", "--dest", str(named_parent), "--force", runtime_dir=uncreated_runtime
+    )
+    assert rc == 0 and forced["ok"] is True
+    assert not marker.exists()
+    assert (installed_dir / "SKILL.md").is_file()
+
+    # 4. --target all installs into claude, codex, and antigravity (~/.gemini/antigravity/skills)
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    env = dict(os.environ)
+    env["HOME"] = str(fake_home)
+    env["AGENTIC_PWNDBG_SOCK_DIR"] = str(uncreated_runtime)
+    proc = subprocess.run(
+        [sys.executable, "-m", "agentic_pwndbg.cli", "install-skill", "--target", "all"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=20,
+    )
+    assert proc.returncode == 0
+    out = json.loads(proc.stdout)
+    assert out["ok"] is True
+    assert [item["target"] for item in out["installed"]] == ["claude", "codex", "antigravity"]
+    for rel in (
+        ".claude/skills/agentic-pwndbg/SKILL.md",
+        ".codex/skills/agentic-pwndbg/SKILL.md",
+        ".gemini/antigravity/skills/agentic-pwndbg/SKILL.md",
+    ):
+        assert (fake_home / rel).is_file()
+
+    # 5. Source self-overwrite guard tested strictly on a temp fixture (never touches tracked repo files)
+    fake_skills_root = tmp_path / "fake_skills_root"
+    fake_src = fake_skills_root / "agentic-pwndbg"
+    fake_src.mkdir(parents=True)
+    (fake_src / "SKILL.md").write_text("---\nname: agentic-pwndbg\n---\n", encoding="utf-8")
+    monkeypatch.setattr(cli_mod, "find_bundled_skill_dir", lambda: fake_src)
+    with pytest.raises(ValueError, match="source"):
+        cli_mod._install_skill(
+            targets=None, dest=str(fake_skills_root), caller_cwd=str(tmp_path), force=True
+        )
+    assert (fake_src / "SKILL.md").is_file()
 
 
 def test_cli_parser_ergonomics_before_and_after_subcommand() -> None:
@@ -157,6 +241,8 @@ def test_cli_stateless_commands_do_not_spawn_daemon(tmp_path: Path) -> None:
     rc, env_info = _run_apwn("check-env", runtime_dir=tmp_path)
     assert rc == 0 and env_info["ok"] is True
     assert env_info["version"] == __version__
+    assert env_info["skill_exists"] is True
+    assert env_info["skill_source"] and Path(env_info["skill_source"]).is_dir()
 
     rc, status = _run_apwn("daemon", "status", runtime_dir=tmp_path)
     assert rc == 0 and status["ok"] is True and status["running"] is False

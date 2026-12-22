@@ -15,13 +15,22 @@ Agent-first **GDB + pwndbg** CLI (`apwn`) + on-demand local daemon + workflow Sk
 ## Quick Setup
 
 ```bash
-git clone https://github.com/Luchutong/agentic-pwndbg.git
-cd agentic-pwndbg
-uv sync --extra dev
-uv run apwn check-env
+# Install the `apwn` CLI (requires Linux / WSL2 + Python-enabled gdb)
+uv tool install git+https://github.com/Luchutong/agentic-pwndbg.git
+# Alternatives without uv:
+# pipx install git+https://github.com/Luchutong/agentic-pwndbg.git
+# python3 -m venv ~/.local/share/apwn-venv && ~/.local/share/apwn-venv/bin/pip install git+https://github.com/Luchutong/agentic-pwndbg.git
+
+# Verify GDB/pwndbg/bridge environment
+apwn check-env
+
+# Install the bundled workflow Skill (choose: claude, codex, antigravity, or all)
+apwn install-skill --target claude
 ```
 
 Confirm `check-env` exits `0` with non-null `gdb_path` and `"bridge_exists": true`.
+
+> **Ask another coding agent to install it for you**: pass this repository URL and ask it to run `uv tool install git+https://github.com/Luchutong/agentic-pwndbg.git` (or `pipx`/`pip`), run `apwn check-env`, and install the skill via `apwn install-skill --target <claude|codex|antigravity|all>`.
 
 ---
 
@@ -100,7 +109,7 @@ apwn stop
 | | `apwn heap` | GLibc 2.23–2.43+ `summary`, `tcache`, `bins`, `chunks`, `chunk_at`, `diff`, `pointers` |
 | | `apwn eval` / `apwn raw` | Batched C/GDB expressions + memory helpers (`u64`/`ptr_at`/`cstr`/`sym`) or raw GDB/Python escape hatch |
 | **Utilities** | `apwn libcs` / `apwn gadgets` | Local libc/loader discovery and Capstone ELF gadget queries (static or live-verified) |
-| | `apwn daemon` / `apwn check-env` | Inspect/stop background daemon or verify GDB/pwndbg/bridge environment |
+| | `apwn daemon` / `apwn check-env` / `apwn install-skill` | Inspect/stop daemon, verify GDB/pwndbg/bridge, or install bundled agent skill |
 
 ---
 

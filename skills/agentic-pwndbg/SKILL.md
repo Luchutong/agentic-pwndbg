@@ -14,6 +14,12 @@ Treat `apwn` as a **runtime microscope (Observation Plane)** and standalone Pyth
 
 The first `apwn start` automatically spawns a per-user background daemon that holds persistent GDB/pwndbg sessions and isolated raw PTYs; subsequent commands reuse the active session automatically without passing `-s/--session`, and the daemon auto-exits when idle with no active sessions.
 
+## 0. Prerequisite Check
+
+Before running debug commands, verify `apwn` is on `PATH` (`command -v apwn`). If missing (requires Linux / WSL2 + Python-enabled `gdb`):
+- Install the CLI directly from GitHub: `uv tool install git+https://github.com/Luchutong/agentic-pwndbg.git` (alternatives: `pipx install git+https://github.com/Luchutong/agentic-pwndbg.git`, or inside a venv via `python3 -m venv ~/.local/share/apwn-venv && ~/.local/share/apwn-venv/bin/pip install git+https://github.com/Luchutong/agentic-pwndbg.git`).
+- Run `apwn check-env` to verify `gdb_path` is non-null and `bridge_exists` is `true` (if `pwndbg_gdbinit` is null, `apwn` automatically falls back to plain GDB).
+
 ## 1. Choose the Right Mode (3-Phase Split)
 
 | Phase | When to Use | Primary Pattern |

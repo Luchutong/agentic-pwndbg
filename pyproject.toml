@@ -44,6 +44,9 @@ agentic-pwndbg = "agentic_pwndbg.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/agentic_pwndbg"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"skills/agentic-pwndbg" = "agentic_pwndbg/_bundled_skill/agentic-pwndbg"
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 

@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,133 @@ from agentic_pwndbg.server.daemon import DaemonClient, DebuggerDaemon, resolve_s
 from agentic_pwndbg.server.gadgets import find_gadgets as find_gadgets_service
 from agentic_pwndbg.server.manager import SessionManager
 from agentic_pwndbg.server.session import discover_pwndbg_gdbinit
+
+_SKILL_NAME = "agentic-pwndbg"
+_SKILL_TARGET_DIRS: dict[str, tuple[str, ...]] = {
+    "claude": (".claude", "skills"),
+    "codex": (".codex", "skills"),
+    "antigravity": (".gemini", "antigravity", "skills"),
+}
+
+
+def find_bundled_skill_dir() -> Path | None:
+    """Locate the bundled `skills/agentic-pwndbg` directory (wheel or editable checkout)."""
+    pkg_dir = Path(__file__).resolve().parent
+    candidates = [
+        pkg_dir / "_bundled_skill" / _SKILL_NAME,
+        pkg_dir.parents[1] / "skills" / _SKILL_NAME,
+    ]
+    for candidate in candidates:
+        if (candidate / "SKILL.md").is_file():
+            return candidate
+    return None
+
+
+def _install_skill(
+    *,
+    targets: list[str] | None,
+    dest: str | None,
+    caller_cwd: str,
+    force: bool = False,
+) -> dict[str, Any]:
+    src = find_bundled_skill_dir()
+    if src is None:
+        raise FileNotFoundError(
+            "Bundled skill directory not found in package or repository checkout."
+        )
+    src_resolved = src.resolve()
+
+    plan: list[tuple[str, Path]] = []
+    seen_paths: set[Path] = set()
+
+    if targets:
+        expanded_targets: list[str] = []
+        for t in targets:
+            if t == "all":
+                expanded_targets.extend(("claude", "codex", "antigravity"))
+            else:
+                expanded_targets.append(t)
+        home = Path.home()
+        for t in expanded_targets:
+            rel_parts = _SKILL_TARGET_DIRS[t]
+            dst = home.joinpath(*rel_parts, _SKILL_NAME)
+            key = Path(os.path.abspath(dst))
+            if key not in seen_paths:
+                seen_paths.add(key)
+                plan.append((t, dst))
+
+    if dest:
+        abs_dest = Path(_abs_path(dest, caller_cwd) or dest)
+        dst = abs_dest / _SKILL_NAME
+        key = Path(os.path.abspath(dst))
+        if key not in seen_paths:
+            seen_paths.add(key)
+            plan.append(("custom", dst))
+
+    if not plan:
+        raise ValueError(
+            "Specify at least one --target {claude,codex,antigravity,all} or --dest DIR."
+        )
+
+    # Validate all destinations before modifying disk so failures stay atomic.
+    for _label, dst in plan:
+        dst_abs = Path(os.path.abspath(dst))
+        dst_real = dst.resolve() if not dst.is_symlink() else dst_abs
+        if (
+            dst_abs == src_resolved
+            or dst_real == src_resolved
+            or dst_abs in src_resolved.parents
+            or dst_real in src_resolved.parents
+            or src_resolved in dst_abs.parents
+            or src_resolved in dst_real.parents
+        ):
+            raise ValueError(f"Refusing to install bundled skill over/inside its own source: {dst}")
+        if dst.exists() or dst.is_symlink():
+            if not force:
+                raise ValueError(
+                    f"Destination already exists: {dst} (pass --force to overwrite)"
+                )
+
+    files = sorted(
+        str(p.relative_to(src)).replace(os.sep, "/") for p in src.rglob("*") if p.is_file()
+    )
+    installed: list[dict[str, str]] = []
+    for label, dst in plan:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        if not force:
+            # Never delete an existing path when --force is False; let copytree reject races.
+            shutil.copytree(src, dst)
+        else:
+            staging_root = Path(
+                tempfile.mkdtemp(dir=str(dst.parent), prefix=f".{_SKILL_NAME}.staging-")
+            )
+            staged_new = staging_root / _SKILL_NAME
+            backup_old = staging_root / "previous"
+            moved_old = False
+            try:
+                shutil.copytree(src, staged_new)
+                if dst.is_symlink() or dst.is_file():
+                    dst.unlink()
+                elif dst.is_dir():
+                    os.replace(dst, backup_old)
+                    moved_old = True
+                try:
+                    os.replace(staged_new, dst)
+                except BaseException:
+                    if moved_old and not dst.exists() and backup_old.exists():
+                        os.replace(backup_old, dst)
+                    raise
+            finally:
+                shutil.rmtree(staging_root, ignore_errors=True)
+        installed.append({"target": label, "path": str(dst)})
+
+    return {
+        "ok": True,
+        "version": __version__,
+        "source": str(src),
+        "installed": installed,
+        "files": files,
+    }
 
 
 def _check_env(gdb_binary: str, pwndbg_path: str | None) -> dict[str, object]:
@@ -31,6 +159,7 @@ def _check_env(gdb_binary: str, pwndbg_path: str | None) -> dict[str, object]:
             gdb_version = f"error: {exc}"
     pwn_init = discover_pwndbg_gdbinit(pwndbg_path)
     bridge_entry = Path(__file__).resolve().parent / "bridge" / "entry.py"
+    skill_dir = find_bundled_skill_dir()
     return {
         "ok": bool(gdb_resolved and bridge_entry.is_file()),
         "version": __version__,
@@ -40,6 +169,8 @@ def _check_env(gdb_binary: str, pwndbg_path: str | None) -> dict[str, object]:
         "pwndbg_gdbinit": str(pwn_init) if pwn_init else None,
         "bridge_entry": str(bridge_entry),
         "bridge_exists": bridge_entry.is_file(),
+        "skill_source": str(skill_dir) if skill_dir else None,
+        "skill_exists": skill_dir is not None,
     }
 
 
@@ -216,6 +347,31 @@ def build_parser() -> argparse.ArgumentParser:
 
     # check-env
     sub.add_parser("check-env", parents=[common], help="Inspect local GDB, pwndbg, and bridge installation.")
+
+    # install-skill
+    p_skill = sub.add_parser(
+        "install-skill",
+        parents=[common],
+        help="Copy the bundled agent workflow skill into an agent's skills directory.",
+    )
+    p_skill.add_argument(
+        "--target",
+        dest="targets",
+        action="append",
+        choices=("claude", "codex", "antigravity", "all"),
+        default=None,
+        help="Agent target (repeatable: claude, codex, antigravity, or all).",
+    )
+    p_skill.add_argument(
+        "--dest",
+        default=None,
+        help="Custom skills root directory (installs <dest>/agentic-pwndbg).",
+    )
+    p_skill.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite existing installed skill directory.",
+    )
 
     # daemon
     p_daemon = sub.add_parser("daemon", parents=[common], help="Inspect, stop, or run the local background daemon.")
@@ -559,6 +715,14 @@ def _dispatch_cli(args: argparse.Namespace) -> dict[str, Any]:
 
     if args.check_env or cmd == "check-env":
         return _check_env(gdb_effective, _abs_path(args.pwndbg_path, caller_cwd))
+
+    if cmd == "install-skill":
+        return _install_skill(
+            targets=args.targets,
+            dest=args.dest,
+            caller_cwd=caller_cwd,
+            force=bool(args.force),
+        )
 
     if cmd == "libcs":
         extra_dirs = (
