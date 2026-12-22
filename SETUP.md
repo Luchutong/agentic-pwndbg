@@ -59,7 +59,7 @@ Expected `--check-env` output (exit code `0`):
 
 ```json
 {
-  "version": "0.7.1",
+  "version": "0.7.2",
   "python": "3.12.3",
   "gdb_path": "/usr/bin/gdb",
   "gdb_version": "GNU gdb (Ubuntu 15.1-1ubuntu1~24.04.1) 15.1",
@@ -258,7 +258,29 @@ PY
 
 ---
 
-## 5. Environment Variables Reference
+## 5. Install the Agent Workflow Skill (Optional, Recommended)
+
+This repository bundles an agent-neutral workflow skill at [`skills/agentic-pwndbg/`](skills/agentic-pwndbg/SKILL.md) (with templates in [`references/patterns.md`](skills/agentic-pwndbg/references/patterns.md)) following the standard `skills/<name>/SKILL.md` layout. It teaches AI agents when to use MCP directly, when to drive complex interactions via Python + `debug_start(mode="attach", driver_cmd=...)`, and when to converge to a standalone script.
+
+Copy (or symlink) `skills/agentic-pwndbg` into your agent's skill directory:
+
+```bash
+# Claude Code
+mkdir -p ~/.claude/skills
+cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.claude/skills/
+
+# Codex CLI
+mkdir -p ~/.codex/skills
+cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.codex/skills/
+
+# Antigravity (global)
+mkdir -p ~/.gemini/config/skills
+cp -r /abs/path/to/agentic-pwndbg/skills/agentic-pwndbg ~/.gemini/config/skills/
+```
+
+---
+
+## 6. Environment Variables Reference
 
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
@@ -270,7 +292,7 @@ PY
 
 ---
 
-## 6. Troubleshooting
+## 7. Troubleshooting
 
 | Symptom | Cause & Fix |
 | :--- | :--- |

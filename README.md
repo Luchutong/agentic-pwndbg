@@ -2,7 +2,7 @@
 
 Agent-first **GDB + pwndbg** MCP server (18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and an isolated inferior PTY.
 
-> **Setting up for an AI agent?** Follow [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke tests, and troubleshooting.
+> **Setting up for an AI agent?** Follow [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke tests, and troubleshooting, and see [`skills/agentic-pwndbg/SKILL.md`](skills/agentic-pwndbg/SKILL.md) for the bundled agent debugging workflow skill.
 
 ## Quick Setup
 
