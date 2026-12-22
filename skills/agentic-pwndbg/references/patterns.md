@@ -1,18 +1,44 @@
-# Agentic Pwndbg Workflow Patterns
+# Agentic Pwndbg CLI Workflow Patterns
 
-Reference templates for the 3-phase debugging workflow described in [SKILL.md](../SKILL.md).
+Copy-pasteable recipes for the 3-phase workflow in [SKILL.md](../SKILL.md).
 
 ---
 
-## Pattern 1: Managed Python Driver + Zero-Race MCP Attach
+## Pattern 1: Early Exploration (`apwn` CLI + Chained Inspection)
 
-Use this pattern whenever reaching the buggy state requires loops, dynamic leak parsing, or complex binary protocol framing.
+First `apwn start` auto-launches the background daemon and sets the current active session so later commands omit `-s`:
+
+```bash
+# 1. Launch with custom stripped libc + loader and stop cleanly at first read(0)
+apwn start ./chal \
+  --libc ./libc-2.27.so \
+  --ld ./ld-2.27.so \
+  --until-stdin
+
+# 2. Send binary payload (raw PTY enabled by default) and inspect state in one shell turn
+apwn io --hex 310a000304 --expect "Menu>" \
+  && apwn layout bases \
+  && apwn heap summary \
+  && apwn eval '&main_arena' '&tcache' 'u64(libc!__free_hook)'
+
+# 3. Lossless raw memory read + module-relative breakpoint
+apwn mem raw libc!__malloc_hook-0x30 64
+apwn bp add libc!_int_malloc+0x120
+apwn bp add --kind watch libc!__free_hook
+
+# 4. Close session (daemon auto-exits once idle with 0 sessions)
+apwn stop
+```
+
+---
+
+## Pattern 2: Managed Python Driver + Zero-Race Attach
+
+Move complex setup, loops, and dynamic leak parsing into a Python script (`drive.py`), and attach `apwn` only at the target state.
 
 ### 1. Driver script (`drive.py`)
 
-Key rules:
-1. Under Ubuntu's default `kernel.yama.ptrace_scope=1`, grant ptrace permission to sibling GDB processes via `prctl(PR_SET_PTRACER, PR_SET_PTRACER_ANY)` in `preexec_fn` (note: `pwntools.process` already does this automatically).
-2. Complete all setup steps, print a readiness line containing the target PID, flush stdout, and block on `sys.stdin.readline()` until MCP releases it.
+Under Ubuntu's default `kernel.yama.ptrace_scope=1`, grant sibling ptrace access via `PR_SET_PTRACER_ANY` (`pwntools.process` does this automatically):
 
 ```python
 import ctypes
@@ -31,96 +57,76 @@ def _allow_ptrace() -> None:
 
 
 proc = subprocess.Popen(
-    ["./ld-2.27.so", "--library-path", ".", "./target"],
+    ["./ld-2.27.so", "--library-path", ".", "./chal"],
     stdin=subprocess.PIPE,
     stdout=subprocess.PIPE,
     preexec_fn=_allow_ptrace,
 )
 
-# 1. Run all setup interactions deterministically in Python...
+# 1. Run deterministic setup interactions in Python...
 assert proc.stdin and proc.stdout
 # proc.stdin.write(...); proc.stdin.flush()
 
-# 2. Signal MCP to attach and arm breakpoints
+# 2. Signal apwn to attach and arm breakpoints
 print(f"READY PID={proc.pid}", flush=True)
 
-# 3. Block until MCP resumes GDB and triggers release_driver
+# 3. Wait until apwn confirms GDB resumed the inferior
 sys.stdin.readline()
 
-# 4. Send the trigger input that hits the GDB breakpoint
+# 4. Trigger the action of interest
 proc.stdin.write(b"trigger\n")
 proc.stdin.flush()
 print(proc.stdout.read(4096).decode("utf-8", errors="replace"), flush=True)
 proc.wait()
 ```
 
-### 2. MCP tool sequence
+### 2. Attach, release, and inspect via `apwn`
 
-```python
-# Attach, load target/libc metadata, and arm module-relative breakpoints in 1 call
-s = debug_start(
-    mode="attach",
-    target_binary="./target",
-    driver_cmd=["python3", "drive.py"],
-    driver_ready_regex=r"READY PID=(?P<pid>\d+)",
-    breakpoints=[
-        {"location": "libc!_int_malloc+0x120"},
-        {"location": "libc!__free_hook", "kind": "watch"},
-    ],
-)
-sid = s["session_id"]
+```bash
+# Attach, load symbols, and arm breakpoints in 1 command
+apwn start \
+  --target-binary ./chal \
+  --driver python3 --driver drive.py \
+  --driver-ready-regex 'READY PID=(?P<pid>\d+)' \
+  --bp libc!_int_malloc+0x120 \
+  --bp watch:libc!__free_hook
 
 # Resume GDB and wake drive.py only after /proc confirms target left tracing-stop
-hit = debug_run(
-    session_id=sid,
-    action="continue",
-    release_driver={"stdin": "GO\n"},
-)
+apwn run continue --release-stdin $'GO\n'
 
-# Inspect runtime evidence structurally
-mem = inspect_memory(session_id=sid, mode="raw", address="libc!__malloc_hook-0x30", size=64)
-heap = inspect_heap(session_id=sid, view="summary")
-vals = eval_batch(session_id=sid, expressions=["&main_arena", "&tcache", "u64(libc!__free_hook)"])
+# Inspect runtime evidence
+apwn ctx && apwn heap bins && apwn mem raw libc!__malloc_hook-0x30 64
 
 # Clean up GDB + driver process group
-debug_stop(session_id=sid)
+apwn stop
 ```
 
 ---
 
-## Pattern 2: Quick Exploration with Custom Stripped Libc
+## Pattern 3: Quick `apwn` Command Reference
 
-Use this for short (<8 step) verification runs before writing a full driver script.
-
-```python
-s = debug_start(
-    mode="launch",
-    binary="./target",
-    libc_path="./libc-2.27.so",   # auto-stages libc.so.6 in session scratch dir
-    ld_path="./ld-2.27.so",
-    auto_run="until_stdin",       # stops cleanly at first read(0) without SIGINT
-)
-# Check s["glibc_compatibility"]["compatible"] and s["inferior_tty_raw"] == True
-sid = s["session_id"]
-
-# Short binary-safe scenario (use data_expr for packed integers/NUL bytes)
-res = debug_scenario(
-    session_id=sid,
-    steps=[
-        {"op": "send", "data_expr": "b'1\\n' + p64(0x41414141) + b'\\x00\\x03\\x04'"},
-        {"op": "expect", "text": "Menu>", "timeout_ms": 2000},
-        {"op": "inspect_heap", "view": "summary"},
-    ],
-)
-debug_stop(session_id=sid)
-```
+| Task | Command |
+| :--- | :--- |
+| Check GDB/pwndbg/bridge env | `apwn check-env` |
+| Discover local libc/loader pairs | `apwn libcs` |
+| Start & stop at stdin | `apwn start ./bin --until-stdin` |
+| Start with inferior args | `apwn start ./bin --until-stdin -- --loop arg2` |
+| List active sessions | `apwn sessions` |
+| Add breakpoint / watchpoint | `apwn bp add pie!main+0x20` / `apwn bp add --kind watch libc!__free_hook` |
+| Continue to location / output | `apwn run continue --until libc!malloc` / `--until-output "OK"` |
+| Binary I/O + expect | `apwn io --hex 000304 --expect "Menu>"` |
+| Lossless memory / disasm / search | `apwn mem raw libc!main_arena 128` / `apwn mem search --pattern "/bin/sh"` |
+| Heap summary / bins / diff | `apwn heap summary` / `apwn heap chunks --save-snapshot s1` / `apwn heap diff --diff-from s1` |
+| Heap allocation timeline | `apwn heap-trace --max-events 30 --until-idle-ms 200` |
+| Batch expression evaluation | `apwn eval '&main_arena' '&tcache' 'u64($rsp)'` |
+| Short JSON scenario | `apwn scenario --steps-json '[{"op":"send","data":"1\n"},{"op":"expect","text":"OK"}]'` |
+| Static or live gadget query | `apwn gadgets --path ./bin --preset pop_rdi` / `apwn gadgets --module libc --preset pop_rdi` |
+| Restart / stop / daemon control | `apwn restart` / `apwn stop` / `apwn daemon status` / `apwn daemon stop` |
 
 ---
 
-## Pattern 3: Converging to a Standalone Deliverable
+## Pattern 4: Converging to a Standalone Script
 
-Once MCP confirms the runtime facts (offsets, alignment, memory layout, crash cause):
-1. Call `debug_stop(session_id=sid)` so no stale debugger holds resources.
-2. Remove the `READY PID=...` / `sys.stdin.readline()` attach gate from your Python script (or guard it behind a `--debug` CLI flag).
-3. Add robust framing (`recvuntil`/`recvn`), timeouts, and retry loops for remote/production runs.
-4. Keep the standalone script as the single source of truth; re-attach MCP via `--debug` only if a new discrepancy appears.
+1. Run `apwn stop` once offsets, alignment, and crash causes are confirmed.
+2. Remove the `READY PID=...` / `sys.stdin.readline()` gate from your Python script (or keep it behind `--debug`).
+3. Add robust TCP framing (`recvuntil`/`recvn`), timeouts, and retry loops for final local/remote execution.

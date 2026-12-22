@@ -1,3 +1,3 @@
-"""Agent-first GDB & pwndbg MCP server with structured in-process bridge."""
+"""Agent-first GDB & pwndbg CLI + on-demand local daemon with structured in-process bridge."""
 
-__version__ = "0.7.2"
+__version__ = "0.8.0"

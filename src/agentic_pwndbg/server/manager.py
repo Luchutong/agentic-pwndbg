@@ -76,6 +76,7 @@ class SessionManager:
         auto_run: bool | str = False,
         auto_run_timeout_ms: int = 10000,
         pty_raw: bool = True,
+        gdb_binary: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         effective_follow_fork = follow_fork_mode or "parent"
@@ -89,7 +90,7 @@ class SessionManager:
         try:
             session = GdbSession(
                 session_id=session_id,
-                gdb_binary=self._gdb_binary,
+                gdb_binary=gdb_binary or self._gdb_binary,
                 gdbinit_mode=gdbinit_mode,
                 pwndbg_path=pwndbg_path,
                 pty_raw=pty_raw,
@@ -169,6 +170,7 @@ class SessionManager:
                 "remote": remote,
                 "gdbinit_mode": gdbinit_mode,
                 "pwndbg_path": pwndbg_path,
+                "gdb_binary": gdb_binary,
                 "pty_raw": pty_raw,
                 "follow_fork_mode": effective_follow_fork,
                 "detach_on_fork": detach_on_fork,

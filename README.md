@@ -1,8 +1,16 @@
 # agentic-pwndbg
 
-Agent-first **GDB + pwndbg** MCP server (18 structured tools) for Ubuntu Linux / WSL2, powered by an in-process Python bridge and an isolated inferior PTY.
+Agent-first **GDB + pwndbg** CLI (`apwn`) + on-demand local daemon + workflow Skill for Linux / WSL2, powered by an in-process Python bridge and an isolated raw PTY.
 
-> **Setting up for an AI agent?** Follow [SETUP.md](SETUP.md) for copy-pasteable `stdio` and Streamable HTTP configs (Claude Code, Codex CLI, Cursor, T3 Code, Windows + WSL2), smoke tests, and troubleshooting, and see [`skills/agentic-pwndbg/SKILL.md`](skills/agentic-pwndbg/SKILL.md) for the bundled agent debugging workflow skill.
+> **Looking for the legacy MCP server?** The full 18-tool MCP (`stdio` + Streamable HTTP) implementation is preserved on the [`mcp`](https://github.com/Luchutong/agentic-pwndbg/tree/mcp) branch.
+> **Setting up for an AI agent?** Follow [SETUP.md](SETUP.md) for installation, smoke checks, and wiring [`skills/agentic-pwndbg/SKILL.md`](skills/agentic-pwndbg/SKILL.md) into Claude Code, Codex CLI, or Antigravity.
+
+## Why Skill + CLI + On-Demand Daemon?
+
+- **Zero idle token tax**: No persistent MCP tool-schema overhead—agents load [`SKILL.md`](skills/agentic-pwndbg/SKILL.md) on demand only when debugging native binaries.
+- **Persistent GDB without manual servers**: The first `apwn start` auto-spawns a private per-user Unix-socket daemon holding live GDB sessions and raw PTYs; subsequent commands automatically target the active session and the daemon auto-exits once idle with no active sessions.
+- **Native Shell composability**: Every command prints compact structured JSON and exits `0`/`1` matching `"ok"`, so agents can chain `apwn bp ... && apwn run ... && apwn heap summary | jq ...` in one turn.
+- **Minimal runtime footprint**: Pure Python stdlib + `capstone` (no `mcp`, `uvicorn`, or `pydantic` overhead).
 
 ## Quick Setup
 
@@ -10,126 +18,89 @@ Agent-first **GDB + pwndbg** MCP server (18 structured tools) for Ubuntu Linux /
 git clone https://github.com/Luchutong/agentic-pwndbg.git
 cd agentic-pwndbg
 uv sync --extra dev
-uv run agentic-pwndbg --check-env
+uv run apwn check-env
 ```
 
-Confirm `--check-env` exits `0` with non-null `gdb_path` and `"bridge_exists": true`.
+Confirm `check-env` exits `0` with non-null `gdb_path` and `"bridge_exists": true`.
 
 ---
 
 ## Architecture
 
-`agentic-pwndbg` splits debugger control into two clean layers so LLM agents get structured JSON instead of noisy terminal scraping:
+`agentic-pwndbg` splits debugger control into three clean layers:
 
-1. **MCP Server & Supervisor (`src/agentic_pwndbg/server/`)**:
-   - Supports **MCP `stdio`** and **Streamable HTTP** (`--transport streamable-http`).
-   - Modular components: `manager.py` (session registry & lifecycle), `launch_spec.py` (loader/debuginfo pairing), `attach_sync.py` (`/proc` discovery, managed external drivers, kernel-verified resume release triggers), `io_interact.py` (binary-safe PTY I/O + `auto_continue`), `scenario.py` (multi-step batching), `budget.py` (response capping + spill-to-disk), `schemas.py` & `mcp_server.py` (portable, token-budgeted MCP tool schemas).
-2. **In-Process GDB/pwndbg Bridge (`src/agentic_pwndbg/bridge/`)**:
-   - Pure Python stdlib + `gdb` + optional `pwndbg` over Unix domain socket NDJSON (`rpc_server.py`).
-   - Modular components: `addr.py` (`module!symbol±offset` & chained relative address resolver), `handlers.py` + `handlers_{exec,heap,inspect}.py`, `pwndbg_adapter.py` + `pwn_{heap,symbols}.py`, `heap_nosym.py` (stripped glibc 2.23–2.39+ fallback), and `delta.py` (register diffs).
-
----
-
-## Running the MCP Server
-
-### `stdio` (Same-Host Linux / WSL2)
-
-```bash
-uv run agentic-pwndbg --transport stdio
-```
-
-```bash
-# Claude Code
-claude mcp add --transport stdio agentic-pwndbg -- \
-  uv --directory /path/to/agentic-pwndbg run agentic-pwndbg --transport stdio
-```
-
-### Streamable HTTP (WSL2, Docker, Remote, Multi-Client)
-
-```bash
-uv run agentic-pwndbg --transport streamable-http --host 127.0.0.1 --port 8765 --path /mcp
-```
-
-```bash
-# Claude Code
-claude mcp add --transport http agentic-pwndbg http://127.0.0.1:8765/mcp
-```
-
-### Key CLI Flags & Env Vars
-
-| Option / Env Var | Default | Description |
-| :--- | :--- | :--- |
-| `--check-env` | — | Print JSON report of GDB, pwndbg, and bridge paths |
-| `--transport` | `stdio` | `stdio` or `streamable-http` |
-| `--host` / `--port` / `--path` | `127.0.0.1` / `8765` / `/mcp` | Streamable HTTP bind address and endpoint |
-| `--auth-token` / `AGENTIC_PWNDBG_TOKEN` | unset | Optional Bearer token for HTTP requests |
-| `--gdb` / `--pwndbg-path` (`PWNDBG_PATH`) | auto | Override GDB or pwndbg path |
-| `AGENTIC_PWNDBG_CACHE_DIR` | `~/.cache/agentic-pwndbg/gadgets` | Disk cache directory for ELF indexes |
-| `AGENTIC_PWNDBG_DEBUG` | unset | Set `1` to include Python tracebacks in bridge errors |
-
----
-
-## MCP Tools (18 Primitives)
-
-| Category | Tool | Summary |
-| :--- | :--- | :--- |
-| **Session & I/O** | `debug_start` | Launch (`libc_path`/`library_path` + auto loader & `.debug` Build-ID pairing, `auto_run="until_stdin"`), or attach (`pid`, `pid_file`, `process_name`, or managed `driver_cmd` + `driver_ready_regex`), with startup `breakpoints` |
-| | `debug_restart` | Restart inferior preserving `libc`/`ld`/`.debug`/`env`/`main_arena_addr`, or auto-recover GDB |
-| | `debug_io` | Binary-safe PTY I/O (`stdout_b64`/`stdout_hex`), `expect_*`, `auto_continue="auto"` |
-| | `debug_stop` | Close GDB, PTY, and any managed driver process group cleanly |
-| **Execution** | `debug_run` | `run`/`continue`/`continue_until_stdin` (zero-SIGINT syscall entry)/`step_*`/`finish`; `until_output`/`until_idle_ms`; zero-race `release_driver` (`stdin`, `signal_pid`, `touch_file`, `write_file`, `fifo_path`) |
-| | `debug_scenario` | Multi-step server-side batching (`send`, `expect`, `expect_and_send`, `driver_send`, `release_driver`, `extract`, `data_expr`, `assert_*`) |
-| | `debug_breakpoints` | Batch `add`/`remove`/`toggle`/`list` breakpoints, hardware watchpoints, catchpoints (`module!symbol±offset`, `resolved_addr`, `symbolic`) |
-| | `debug_trace` | Collect up to N breakpoint hits + expressions in 1 call (supports `release_driver`) |
-| | `debug_heap_trace` | Record `malloc`/`calloc`/`realloc`/`free` timeline (pre-tcache aware, supports `release_driver`) |
-| | `debug_checkpoint` | Save / restore / list / delete GDB checkpoints |
-| **Inspection** | `inspect_context` | Delta or full registers + pointer chains, disasm, source, backtrace, optional stack telescope |
-| | `inspect_memory` | `telescope`, `hexdump`, `raw` (lossless hex/b64/words), `disasm`, `search`; accepts `module!symbol±offset` and returns `symbolic` + `nearest_symbol` |
-| | `inspect_layout` | `vmmap`, `bases`, `addr_info`, `got_plt`, `libc` (module-scoped ELF symbols & Build-ID) |
-| | `inspect_heap` | GLibc 2.23–2.39+ heap inspector (symbolic + stripped heuristic `main_arena`): `summary`, `tcache`, `bins`, `chunks`, `chunk_at`, `diff`, `pointers` |
-| | `list_available_libcs` | Scan local directories for `libc.so.6` + loader + `.debug` pairs |
-| **Eval & Raw** | `eval_batch` | Batch C/GDB expressions & helpers (`u64`, `u32`, `i64`, `ptr_at`, `cstr`, `bytes_at`, `sym`) with `module!symbol` support |
-| | `exec_raw` | Escape hatch for raw GDB/pwndbg commands or short Python snippets |
-| **ELF Query** | `find_gadgets` | Capstone-based ELF instruction-sequence query with live session verification and disk caching |
+1. **Agent Skill (`skills/agentic-pwndbg/`)**:
+   - Progressive-disclosure workflow guide (`SKILL.md` + `references/patterns.md`) encoding the Observation-Plane vs Execution-Plane boundary (direct `apwn` exploration -> Python driver + zero-race attach -> standalone script delivery).
+2. **CLI & On-Demand Local Daemon (`src/agentic_pwndbg/cli.py`, `src/agentic_pwndbg/server/`)**:
+   - `daemon.py`: Lock-protected (`flock`) auto-spawning Unix-socket NDJSON daemon (`SO_PEERCRED` same-UID check, idle auto-shutdown, implicit current-session tracking).
+   - `manager.py`, `launch_spec.py` (custom `libc_path` auto-staging & loader compatibility), `attach_sync.py` (managed `driver_cmd` + `/proc`-verified `release_driver`), `inferior_io.py` (self-healing raw PTY), `io_interact.py` (structured `signal`/`exited`/`breakpoint`/`timeout` stop errors), `scenario.py`, `budget.py`, `elf_inspect.py`, `gadgets/`.
+3. **In-Process GDB/pwndbg Bridge (`src/agentic_pwndbg/bridge/`)**:
+   - Pure Python stdlib + `gdb` + optional `pwndbg` over Unix-socket NDJSON (`rpc_server.py`).
+   - `addr.py` (`module!symbol±offset`), `handlers_{exec,heap,inspect}.py` (inferior loader-env isolation from `/bin/sh`), `pwn_{heap,symbols}.py`, `heap_nosym.py` (stripped glibc 2.23–2.43+ `main_arena` & `tcache` discovery), and `delta.py` (register diffs).
 
 ---
 
 ## Core Workflows
 
-### 1. Module-Scoped Symbolic Addresses (No Manual Base Math)
+### 1. Early Exploration (Auto-Spawned Daemon + Chained Inspection)
 
-```python
-# Breakpoints, watchpoints, memory inspection, and eval_batch all accept module!symbol+-offset
-debug_breakpoints(
-    session_id=sid,
-    action="add",
-    specs=[
-        {"location": "libc!_int_malloc+0x120"},
-        {"location": "libc!__free_hook", "kind": "watch"},
-    ],
-)
-inspect_memory(session_id=sid, mode="raw", address="libc!__malloc_hook-0x30", size=64)
-eval_batch(session_id=sid, expressions=["u64(libc!__free_hook)", "sym('libc!main_arena')"])
+```bash
+# Auto-spawns daemon, auto-stages libc.so.6 for libc-2.27.so, stops at read(0) with zero SIGINT
+apwn start ./chal --libc ./libc-2.27.so --ld ./ld-2.27.so --until-stdin
+
+# Chain binary I/O + structured layout/heap/symbol inspection in one shell command
+apwn io --hex 310a000304 --expect "Menu>" \
+  && apwn layout bases \
+  && apwn heap summary \
+  && apwn eval '&main_arena' '&tcache'
+
+# Lossless raw memory and module-relative breakpoints (no manual base arithmetic)
+apwn mem raw libc!__malloc_hook-0x30 64
+apwn bp add libc!_int_malloc+0x120
+apwn bp add --kind watch libc!__free_hook
+
+apwn stop
 ```
 
-### 2. Managed Driver Attach + Zero-Race Release
+### 2. Managed Python Driver + Zero-Race Attach
 
-```python
-# Spawn driver, wait for target readiness, attach GDB, and arm breakpoints in 1 call
-s = debug_start(
-    mode="attach",
-    driver_cmd=["python3", "drive.py"],
-    driver_ready_regex=r"READY PID=(?P<pid>\d+)",
-    breakpoints=[{"location": "libc!_int_malloc+0x120"}],
-)
+```bash
+# Launch external driver, wait for READY PID=..., attach GDB, and arm breakpoints in 1 command
+apwn start \
+  --target-binary ./chal \
+  --driver python3 --driver drive.py \
+  --driver-ready-regex 'READY PID=(?P<pid>\d+)' \
+  --bp libc!_int_malloc+0x120
 
-# Resume inferior and wake driver only after /proc confirms GDB resumed the target
-debug_run(
-    session_id=s["session_id"],
-    action="continue",
-    release_driver={"stdin": "GO\n"},
-)
+# Resume GDB and wake driver only after /proc confirms the inferior left tracing-stop
+apwn run continue --release-stdin $'GO\n'
+
+apwn ctx && apwn heap bins
+apwn stop
 ```
+
+---
+
+## CLI Commands (`apwn` / `agentic-pwndbg`)
+
+| Group | Command | Summary |
+| :--- | :--- | :--- |
+| **Session** | `apwn start [BIN]` | Launch (auto libc/loader staging, `--until-stdin`, `--pty-raw`, `--env` isolation) or attach (`--pid`, `--pid-file`, `--process-name`, `--driver`) with startup `--bp` |
+| | `apwn restart` | Restart target preserving libc/ld/debuginfo/env/`main_arena`/PTY mode |
+| | `apwn stop [--all]` | Close active/specified session (or all) + managed driver process group |
+| | `apwn sessions` | List active sessions and current default session ID |
+| **Execution** | `apwn run [ACTION]` | `run`/`continue`/`continue_until_stdin`/`step_*`/`finish`, `--until`, `--until-output`, `--release-stdin` / `--release-driver` |
+| | `apwn io` | Binary-safe raw PTY I/O (`--data`/`--hex`/`--b64`), `--expect*`, `--auto-continue`, `--raw`/`--cooked` |
+| | `apwn bp` | Batch `list`/`add`/`remove`/`toggle` breakpoints, hardware watchpoints, catchpoints |
+| | `apwn trace` / `apwn heap-trace` | Collect breakpoint hits or `malloc`/`calloc`/`realloc`/`free` timelines |
+| | `apwn scenario` / `apwn checkpoint` | Short server-side batching or GDB checkpoints |
+| **Inspection** | `apwn ctx` | Delta/full registers + pointer chains, disasm, source, backtrace, optional stack |
+| | `apwn mem` | `telescope`, `hexdump`, `raw` (lossless), `disasm`, `search` |
+| | `apwn layout` | `bases`, `vmmap`, `addr_info`, `got_plt`, `libc` |
+| | `apwn heap` | GLibc 2.23–2.43+ `summary`, `tcache`, `bins`, `chunks`, `chunk_at`, `diff`, `pointers` |
+| | `apwn eval` / `apwn raw` | Batched C/GDB expressions + memory helpers (`u64`/`ptr_at`/`cstr`/`sym`) or raw GDB/Python escape hatch |
+| **Utilities** | `apwn libcs` / `apwn gadgets` | Local libc/loader discovery and Capstone ELF gadget queries (static or live-verified) |
+| | `apwn daemon` / `apwn check-env` | Inspect/stop background daemon or verify GDB/pwndbg/bridge environment |
 
 ---
 
@@ -139,7 +110,7 @@ debug_run(
 # Lint
 uv run ruff check src tests
 
-# Run full unit + real GDB/pwndbg + MCP stdio/HTTP E2E suite (incl. schema token-budget guardrails)
+# Run full unit + real GDB/pwndbg + CLI/Daemon E2E suite
 uv run pytest -q
 ```
 
