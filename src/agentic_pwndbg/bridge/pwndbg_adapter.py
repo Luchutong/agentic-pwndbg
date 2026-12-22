@@ -7,6 +7,7 @@ Strictly stdlib + `gdb` + optional `pwndbg` only.
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 from functools import cached_property as cached_property
@@ -67,28 +68,62 @@ from agentic_pwndbg.elf_reader import PT_LOAD as PT_LOAD
 from agentic_pwndbg.elf_reader import ElfFile as ElfFile
 from agentic_pwndbg.elf_reader import Symbol as Symbol
 
+
+def _import_first(*module_names: str) -> Any | None:
+    """Import and return the first available module from `module_names`."""
+    for name in module_names:
+        try:
+            return importlib.import_module(name)
+        except Exception:
+            continue
+    return None
+
+
+PWNDBG_IMPORT_WARNINGS: list[str] = []
+pwndbg: Any = None
+pwndbg_libc: Any = None
+pwndbg_memory: Any = None
+pwndbg_search: Any = None
+pwndbg_chain: Any = None
+pwndbg_arguments: Any = None
+HAS_PWNDBG = False
+
 try:
-    import pwndbg  # type: ignore[import-not-found]
+    import pwndbg as _pwndbg_mod  # type: ignore[import-not-found]
     import pwndbg.aglib  # type: ignore[import-not-found]
-    import pwndbg.aglib.disasm  # type: ignore[import-not-found]
-    import pwndbg.aglib.elf  # type: ignore[import-not-found]
-    import pwndbg.aglib.heap  # type: ignore[import-not-found]
-    import pwndbg.aglib.memory  # type: ignore[import-not-found]
-    import pwndbg.aglib.symbol  # type: ignore[import-not-found]
-    import pwndbg.aglib.vmmap  # type: ignore[import-not-found]
-    import pwndbg.chain  # type: ignore[import-not-found]
-    import pwndbg.search  # type: ignore[import-not-found]
 
-    try:
-        import pwndbg.libc as pwndbg_libc  # type: ignore[import-not-found]
-    except Exception:
-        pwndbg_libc = None  # type: ignore[assignment]
-
+    pwndbg = _pwndbg_mod
     HAS_PWNDBG = True
 except Exception:
-    pwndbg = None  # type: ignore[assignment]
-    pwndbg_libc = None  # type: ignore[assignment]
+    pwndbg = None
     HAS_PWNDBG = False
+
+if HAS_PWNDBG:
+    for _submod in (
+        "pwndbg.aglib.disasm",
+        "pwndbg.aglib.elf",
+        "pwndbg.aglib.heap",
+        "pwndbg.aglib.memory",
+        "pwndbg.aglib.regs",
+        "pwndbg.aglib.symbol",
+        "pwndbg.aglib.vmmap",
+    ):
+        _loaded = _import_first(_submod)
+        if _loaded is None:
+            PWNDBG_IMPORT_WARNINGS.append(f"Optional pwndbg submodule unavailable: {_submod}")
+        elif _submod == "pwndbg.aglib.memory":
+            pwndbg_memory = _loaded
+
+    # pwndbg 2026.10+ (pwndbg#4203) moved `pwndbg.search` -> `pwndbg.aglib.search`;
+    # probe modern `pwndbg.aglib.*` locations first and fall back to legacy top-level paths.
+    pwndbg_search = _import_first("pwndbg.aglib.search", "pwndbg.search")
+    if pwndbg_search is None:
+        PWNDBG_IMPORT_WARNINGS.append(
+            "pwndbg search module unavailable (tried pwndbg.aglib.search, pwndbg.search); using plain GDB search fallback."
+        )
+    pwndbg_chain = _import_first("pwndbg.aglib.chain", "pwndbg.chain")
+    pwndbg_arguments = _import_first("pwndbg.aglib.arguments", "pwndbg.arguments")
+    pwndbg_libc = _import_first("pwndbg.aglib.libc", "pwndbg.libc")
 
 
 def disable_pwndbg_noise() -> None:
@@ -120,6 +155,8 @@ def get_binary_profile() -> dict[str, Any]:
         return base
     base["pwndbg_loaded"] = True
     base["pwndbg_version"] = getattr(pwndbg, "__version__", "unknown")
+    if PWNDBG_IMPORT_WARNINGS:
+        base["pwndbg_import_warnings"] = list(PWNDBG_IMPORT_WARNINGS)
 
     # Best-effort checksec extraction
     checksec: dict[str, Any] = {}
@@ -262,10 +299,10 @@ def get_bases(
 
 
 def format_chain(value: int, limit: int = 5) -> str:
-    if not HAS_PWNDBG or not fb.is_process_alive():
+    if not HAS_PWNDBG or pwndbg_chain is None or not fb.is_process_alive():
         return ""
     try:
-        formatted = pwndbg.chain.format(value, limit=limit)
+        formatted = pwndbg_chain.format(value, limit=limit)
         cleaned = fb.strip_ansi(str(formatted)).strip()
         # Avoid redundant output when chain is just the raw hex value itself
         if cleaned.lower() in (hex(value).lower(), f"0x{value:x}", "0x0"):
@@ -362,9 +399,10 @@ def get_disasm(address: int | None = None, before: int = 2, after: int = 6) -> l
 
 def _get_call_args_summary() -> list[str]:
     try:
-        import pwndbg.arguments  # type: ignore[import-not-found]
-
-        args = pwndbg.arguments.get(pwndbg.aglib.disasm.one(fb.get_pc()))
+        args_mod = pwndbg_arguments or _import_first("pwndbg.aglib.arguments", "pwndbg.arguments")
+        if args_mod is None:
+            return []
+        args = args_mod.get(pwndbg.aglib.disasm.one(fb.get_pc()))
         res: list[str] = []
         for arg, val in args[:6]:
             name = getattr(arg, "name", None) or "arg"
@@ -377,13 +415,13 @@ def _get_call_args_summary() -> list[str]:
 
 
 def telescope(addr: int, count: int = 8) -> list[dict[str, Any]]:
-    if not HAS_PWNDBG or not fb.is_process_alive():
+    if not HAS_PWNDBG or pwndbg_memory is None or not fb.is_process_alive():
         return fb.telescope_plain(addr, count=count)
     ptrsize = fb.get_arch_info()["ptrsize"]
     endian = fb.get_arch_info()["endian"]
     rows: list[dict[str, Any]] = []
     try:
-        raw = pwndbg.aglib.memory.read(addr, ptrsize * count)
+        raw = pwndbg_memory.read(addr, ptrsize * count)
     except Exception as exc:
         return [{"error": str(exc)}]
     for i in range(count):

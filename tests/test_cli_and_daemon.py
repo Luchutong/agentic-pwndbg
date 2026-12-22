@@ -13,6 +13,7 @@ import textwrap
 import time
 import tomllib
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -165,6 +166,185 @@ def test_cli_install_skill_targets_dest_and_guards(
             targets=None, dest=str(fake_skills_root), caller_cwd=str(tmp_path), force=True
         )
     assert (fake_src / "SKILL.md").is_file()
+
+
+def test_discover_pwndbg_parses_user_gdbinit_and_respects_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agentic_pwndbg.server import session as session_mod
+
+    fake_home = tmp_path / "home"
+    fake_home.mkdir()
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("PWNDBG_PATH", raising=False)
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setattr(session_mod, "_PWNDBG_SYSTEM_CANDIDATE_PATHS", ())
+
+    # Custom pwndbg location (with spaces, not ~/pwndbg) + non-pwndbg script (gef)
+    custom_pwn = tmp_path / "Debug Tools" / "qwb2026" / "pwndbg" / "gdbinit.py"
+    custom_pwn.parent.mkdir(parents=True)
+    custom_pwn.write_text("# pwndbg init\n", encoding="utf-8")
+
+    gef = tmp_path / "gef" / "gef.py"
+    gef.parent.mkdir(parents=True)
+    gef.write_text("# gef\n", encoding="utf-8")
+
+    # Nested gdbinit + cycle + unresolvable ~user + commented line + non-pwndbg source
+    nested = fake_home / ".gdbinit.local"
+    nested.write_text(
+        f"source {fake_home / '.gdbinit'}\n"
+        f"source ~nonexistent_user_for_apwn_test/pwndbg/gdbinit.py\n"
+        f"source -s {custom_pwn}\n",
+        encoding="utf-8",
+    )
+    (fake_home / ".gdbinit").write_text(
+        f"# source /nonexistent/pwndbg/gdbinit.py\n"
+        f"source {gef}\n"
+        f"source {nested}\n",
+        encoding="utf-8",
+    )
+
+    assert session_mod.discover_pwndbg_gdbinit() == custom_pwn.resolve()
+
+    # XDG gdbinit takes precedence over ~/.gdbinit (matching GDB's actual lookup order)
+    xdg_pwn = tmp_path / "xdg_pwndbg" / "gdbinit.py"
+    xdg_pwn.parent.mkdir(parents=True)
+    xdg_pwn.write_text("# xdg pwndbg\n", encoding="utf-8")
+    xdg_gdbinit = fake_home / ".config" / "gdb" / "gdbinit"
+    xdg_gdbinit.parent.mkdir(parents=True)
+    xdg_gdbinit.write_text(f'source "{xdg_pwn}"\n', encoding="utf-8")
+    assert session_mod.discover_pwndbg_gdbinit() == xdg_pwn.resolve()
+
+    # Precedence: PWNDBG_PATH overrides user gdbinit; explicit overrides PWNDBG_PATH
+    env_pwn = tmp_path / "env_pwndbg" / "gdbinit.py"
+    env_pwn.parent.mkdir(parents=True)
+    env_pwn.write_text("# env pwndbg\n", encoding="utf-8")
+    monkeypatch.setenv("PWNDBG_PATH", str(env_pwn.parent))
+    assert session_mod.discover_pwndbg_gdbinit() == env_pwn.resolve()
+
+    explicit_pwn = tmp_path / "explicit_pwndbg" / "gdbinit.py"
+    explicit_pwn.parent.mkdir(parents=True)
+    explicit_pwn.write_text("# explicit pwndbg\n", encoding="utf-8")
+    assert session_mod.discover_pwndbg_gdbinit(str(explicit_pwn)) == explicit_pwn.resolve()
+
+
+def test_pwndbg_adapter_supports_aglib_search_and_resilient_submodules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+    import types
+
+    import agentic_pwndbg.bridge as bridge_pkg
+
+    bridge_submods = (
+        "agentic_pwndbg.bridge.pwndbg_adapter",
+        "agentic_pwndbg.bridge.gdb_fallback",
+        "agentic_pwndbg.bridge.pwn_symbols",
+        "agentic_pwndbg.bridge.pwn_heap",
+    )
+    saved_bridge_attrs = {
+        name.rsplit(".", 1)[-1]: getattr(bridge_pkg, name.rsplit(".", 1)[-1])
+        for name in bridge_submods
+        if hasattr(bridge_pkg, name.rsplit(".", 1)[-1])
+    }
+
+    def _load_adapter_with_fake_pwndbg(*, search_location: str, include_memory: bool = True) -> Any:
+        fake_gdb = types.ModuleType("gdb")
+        fake_pwndbg = types.ModuleType("pwndbg")
+        fake_pwndbg.__version__ = "2026.10.28"  # type: ignore[attr-defined]
+        fake_aglib = types.ModuleType("pwndbg.aglib")
+        fake_pwndbg.aglib = fake_aglib  # type: ignore[attr-defined]
+
+        mods: dict[str, types.ModuleType] = {
+            "gdb": fake_gdb,
+            "pwndbg": fake_pwndbg,
+            "pwndbg.aglib": fake_aglib,
+        }
+        for name in ("disasm", "elf", "heap", "memory", "regs", "symbol", "vmmap"):
+            if name == "memory" and not include_memory:
+                continue
+            sub = types.ModuleType(f"pwndbg.aglib.{name}")
+            setattr(fake_aglib, name, sub)
+            mods[f"pwndbg.aglib.{name}"] = sub
+
+        fake_chain = types.ModuleType("pwndbg.chain")
+        fake_chain.format = lambda v, limit=5: f"{hex(v)} -> 'ok'"  # type: ignore[attr-defined]
+        fake_pwndbg.chain = fake_chain  # type: ignore[attr-defined]
+        mods["pwndbg.chain"] = fake_chain
+
+        if search_location == "aglib":
+            fake_search = types.ModuleType("pwndbg.aglib.search")
+            fake_search.search = lambda pat, start=0, end=0, limit=50: iter([start + 0x10])  # type: ignore[attr-defined]
+            fake_aglib.search = fake_search  # type: ignore[attr-defined]
+            mods["pwndbg.aglib.search"] = fake_search
+        elif search_location == "legacy":
+            fake_search = types.ModuleType("pwndbg.search")
+            fake_search.search = lambda pat, start=0, end=0, limit=50: iter([start + 0x20])  # type: ignore[attr-defined]
+            fake_pwndbg.search = fake_search  # type: ignore[attr-defined]
+            mods["pwndbg.search"] = fake_search
+
+        for k in list(sys.modules):
+            if k == "pwndbg" or k.startswith("pwndbg.") or k in bridge_submods:
+                monkeypatch.delitem(sys.modules, k, raising=False)
+        for k, m in mods.items():
+            monkeypatch.setitem(sys.modules, k, m)
+
+        return importlib.import_module("agentic_pwndbg.bridge.pwndbg_adapter")
+
+    try:
+        # 1. pwndbg 2026.10.28+ (`pwndbg.aglib.search`, NO `pwndbg.search`)
+        pwn_new = _load_adapter_with_fake_pwndbg(search_location="aglib")
+        assert pwn_new.HAS_PWNDBG is True
+        assert pwn_new.pwndbg_search is sys.modules["pwndbg.aglib.search"]
+        monkeypatch.setattr(pwn_new.fb, "is_process_alive", lambda: True)
+        monkeypatch.setattr(
+            pwn_new,
+            "get_vmmap",
+            lambda: [{"start": 0x400000, "end": 0x401000, "base": 0x400000, "perms": "r--p", "objfile": "/bin/x"}],
+        )
+        res_new = pwn_new.search_memory(b"ABCD")
+        assert res_new["returned"] == 1 and res_new["hits"][0]["addr"] == "0x400010"
+
+        # 2. Legacy pwndbg (`pwndbg.search`, NO `pwndbg.aglib.search`)
+        pwn_old = _load_adapter_with_fake_pwndbg(search_location="legacy")
+        assert pwn_old.HAS_PWNDBG is True
+        assert pwn_old.pwndbg_search is sys.modules["pwndbg.search"]
+        monkeypatch.setattr(pwn_old.fb, "is_process_alive", lambda: True)
+        monkeypatch.setattr(
+            pwn_old,
+            "get_vmmap",
+            lambda: [{"start": 0x500000, "end": 0x501000, "base": 0x500000, "perms": "r--p", "objfile": "/bin/y"}],
+        )
+        res_old = pwn_old.search_memory(b"ABCD")
+        assert res_old["returned"] == 1 and res_old["hits"][0]["addr"] == "0x500020"
+
+        # 3. Missing search & memory submodules keep pwndbg enabled and fall back cleanly to plain GDB
+        pwn_missing = _load_adapter_with_fake_pwndbg(search_location="none", include_memory=False)
+        assert pwn_missing.HAS_PWNDBG is True
+        assert pwn_missing.pwndbg_search is None
+        assert pwn_missing.pwndbg_memory is None
+        assert pwn_missing.PWNDBG_IMPORT_WARNINGS
+        monkeypatch.setattr(pwn_missing.fb, "is_process_alive", lambda: True)
+        monkeypatch.setattr(
+            pwn_missing.fb,
+            "search_memory_plain",
+            lambda pat, **kw: {"returned": 1, "has_more": False, "hits": [{"addr": "0x600000"}]},
+        )
+        monkeypatch.setattr(
+            pwn_missing.fb,
+            "telescope_plain",
+            lambda addr, count=8: [{"addr": hex(addr), "val": "0x0", "chain": "0x0"}],
+        )
+        assert pwn_missing.search_memory(b"ABCD")["hits"] == [{"addr": "0x600000"}]
+        assert pwn_missing.telescope(0x700000, count=2)[0]["addr"] == "0x700000"
+    finally:
+        for mod_name in bridge_submods:
+            sys.modules.pop(mod_name, None)
+            attr = mod_name.rsplit(".", 1)[-1]
+            if attr in saved_bridge_attrs:
+                setattr(bridge_pkg, attr, saved_bridge_attrs[attr])
+            elif hasattr(bridge_pkg, attr):
+                delattr(bridge_pkg, attr)
 
 
 def test_cli_parser_ergonomics_before_and_after_subcommand() -> None:

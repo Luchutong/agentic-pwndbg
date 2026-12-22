@@ -21,7 +21,13 @@ def search_memory(
 ) -> dict[str, Any]:
     from agentic_pwndbg.bridge import pwndbg_adapter as pwn
 
-    if not pwn.HAS_PWNDBG or not pwn.fb.is_process_alive():
+    search_mod = getattr(pwn, "pwndbg_search", None)
+    if search_mod is None and pwn.pwndbg is not None:
+        search_mod = getattr(getattr(pwn.pwndbg, "aglib", None), "search", None) or getattr(
+            pwn.pwndbg, "search", None
+        )
+    search_fn = getattr(search_mod, "search", None)
+    if not pwn.HAS_PWNDBG or search_fn is None or not pwn.fb.is_process_alive():
         return pwn.fb.search_memory_plain(
             pattern, perms_filter=perms_filter, mapping_filter=mapping_filter, limit=limit
         )
@@ -45,7 +51,7 @@ def search_memory(
                 has_more = True
                 break
             try:
-                gen = pwn.pwndbg.search.search(
+                gen = search_fn(
                     pattern,
                     start=m["start"],
                     end=m["end"],

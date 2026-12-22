@@ -29,10 +29,10 @@ from agentic_pwndbg.server.attach_sync import (
 from agentic_pwndbg.server.budget import apply_response_budget, apply_text_budget
 from agentic_pwndbg.server.inferior_io import InferiorIO
 
-_PWNDBG_CANDIDATE_PATHS = (
-    Path.home() / "pwndbg" / "gdbinit.py",
+_PWNDBG_SYSTEM_CANDIDATE_PATHS = (
     Path("/usr/share/pwndbg/gdbinit.py"),
     Path("/opt/pwndbg/gdbinit.py"),
+    Path("/usr/local/share/pwndbg/gdbinit.py"),
 )
 _EXEC_METHODS = (
     protocol.METHOD_RUN,
@@ -42,18 +42,117 @@ _EXEC_METHODS = (
 )
 
 
+_GDB_SOURCE_RE = re.compile(r"^so(?:u(?:r(?:c(?:e)?)?)?)?\s+(?:(?:-[sv])\s+)*(.+?)\s*$", re.IGNORECASE)
+
+
+def _looks_like_pwndbg_gdbinit(path: Path) -> bool:
+    if not path.is_file():
+        return False
+    try:
+        resolved = path.resolve()
+    except OSError:
+        resolved = path
+    if "pwndbg" in resolved.name.lower() or "pwndbg" in path.name.lower():
+        return True
+    if resolved.name == "gdbinit.py":
+        if "pwndbg" in resolved.parent.name.lower() or "pwndbg" in path.parent.name.lower():
+            return True
+        if (resolved.parent / "pwndbg").is_dir():
+            return True
+    return False
+
+
+def _parse_gdbinit_pwndbg_paths(gdbinit_file: Path, *, max_depth: int = 2) -> list[Path]:
+    """Extract pwndbg `gdbinit.py` paths referenced by `source` directives in a gdbinit file."""
+    found: list[Path] = []
+    visited: set[Path] = set()
+
+    def _scan(cfg_path: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            key = cfg_path.resolve()
+        except OSError:
+            return
+        if key in visited or not cfg_path.is_file():
+            return
+        visited.add(key)
+        try:
+            if cfg_path.stat().st_size > 256 * 1024:
+                return
+            text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            m = _GDB_SOURCE_RE.match(line)
+            if not m:
+                continue
+            target_raw = m.group(1).strip()
+            if len(target_raw) >= 2 and target_raw[0] == target_raw[-1] and target_raw[0] in ("'", '"'):
+                target_raw = target_raw[1:-1]
+            if not target_raw:
+                continue
+            try:
+                target = Path(target_raw).expanduser()
+            except RuntimeError:
+                # Unresolvable `~unknown-user/...` directive — skip safely.
+                continue
+            if not target.is_absolute():
+                # GDB resolves relative `source` paths from its runtime CWD, not the gdbinit dir.
+                continue
+            if _looks_like_pwndbg_gdbinit(target):
+                found.append(target)
+            elif target.is_file() and depth < max_depth:
+                _scan(target, depth + 1)
+
+    _scan(gdbinit_file, 0)
+    return found
+
+
+def _discover_pwndbg_from_user_gdbinit() -> list[Path]:
+    home = Path.home()
+    # Follow GDB's actual user-init lookup precedence: XDG config first, then ~/.gdbinit.
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    xdg_init = (Path(xdg).expanduser() if xdg else home / ".config") / "gdb" / "gdbinit"
+    gdbinit_files: list[Path] = [xdg_init, home / ".gdbinit"]
+
+    discovered: list[Path] = []
+    for cfg in gdbinit_files:
+        discovered.extend(_parse_gdbinit_pwndbg_paths(cfg))
+    return discovered
+
+
+def _safe_expand_path(raw: str) -> Path | None:
+    try:
+        return Path(raw).expanduser()
+    except RuntimeError:
+        return None
+
+
 def discover_pwndbg_gdbinit(explicit_path: str | None = None) -> Path | None:
-    """Locate `pwndbg/gdbinit.py` on Ubuntu."""
-    candidates: list[Path] = []
+    """Locate `pwndbg/gdbinit.py` via explicit path, `PWNDBG_PATH`, user gdbinit, or standard paths."""
+    direct_candidates: list[Path] = []
     if explicit_path:
-        p = Path(explicit_path).expanduser()
-        candidates.append(p / "gdbinit.py" if p.is_dir() else p)
+        p = _safe_expand_path(explicit_path)
+        if p is not None:
+            direct_candidates.append(p / "gdbinit.py" if p.is_dir() else p)
     env_path = os.environ.get("PWNDBG_PATH")
     if env_path:
-        p = Path(env_path).expanduser()
-        candidates.append(p / "gdbinit.py" if p.is_dir() else p)
-    candidates.extend(_PWNDBG_CANDIDATE_PATHS)
-    for cand in candidates:
+        p = _safe_expand_path(env_path)
+        if p is not None:
+            direct_candidates.append(p / "gdbinit.py" if p.is_dir() else p)
+    for cand in direct_candidates:
+        if cand.is_file():
+            return cand.resolve()
+
+    fallback_candidates: list[Path] = []
+    fallback_candidates.extend(_discover_pwndbg_from_user_gdbinit())
+    fallback_candidates.append(Path.home() / "pwndbg" / "gdbinit.py")
+    fallback_candidates.extend(_PWNDBG_SYSTEM_CANDIDATE_PATHS)
+    for cand in fallback_candidates:
         if cand.is_file():
             return cand.resolve()
     return None

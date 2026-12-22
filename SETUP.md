@@ -32,10 +32,10 @@ curl -LsSf https://astral.sh/uv/install.sh | sh
 ### Optional (Recommended): `pwndbg`
 
 `agentic-pwndbg` automatically searches for `pwndbg/gdbinit.py` in this order:
-1. `PWNDBG_PATH` environment variable (directory containing `gdbinit.py`, or direct file path)
-2. `~/pwndbg/gdbinit.py`
-3. `/usr/share/pwndbg/gdbinit.py`
-4. `/opt/pwndbg/gdbinit.py`
+1. Explicit `--pwndbg-path` flag
+2. `PWNDBG_PATH` environment variable (directory containing `gdbinit.py`, or direct file path)
+3. `source` directives in `$XDG_CONFIG_HOME/gdb/gdbinit` (`~/.config/gdb/gdbinit`) and `~/.gdbinit` pointing to a pwndbg `gdbinit.py`
+4. `~/pwndbg/gdbinit.py`, `/usr/share/pwndbg/gdbinit.py`, `/opt/pwndbg/gdbinit.py`, `/usr/local/share/pwndbg/gdbinit.py`
 
 If `pwndbg` is not installed, `apwn` still works via its plain-GDB fallback (`--gdbinit-mode plain_gdb`).
 
